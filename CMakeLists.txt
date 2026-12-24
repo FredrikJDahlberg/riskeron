@@ -72,6 +72,11 @@ endif()
 # Only this file is built for more than the baseline processor. The two -fno options say that nothing reads errno or
 # floating-point traps, without which the pricing loop is not vectorized. -ffast-math stays off: it may reorder sums.
 set(RISKERON_FAST_OPTIONS -O3 -fno-math-errno -fno-trapping-math)
+# GCC fuses multiplications and additions as each loop suits it, so an option without a shock could be rounded another
+# way than the same option in the pricing loop. Clang fuses only within an expression, the same way everywhere.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    list(APPEND RISKERON_FAST_OPTIONS -ffp-contract=off)
+endif()
 if(RISKERON_ARCH)
     list(APPEND RISKERON_FAST_OPTIONS -march=${RISKERON_ARCH})
 endif()

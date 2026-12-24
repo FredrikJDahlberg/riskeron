@@ -144,6 +144,12 @@ class Cluster:
                 return member
         return None
 
+    def vary_backend(self, member):
+        """Without Metal two members have the same backend. If those two lead first, the next leader has to have another,
+        or nothing shows that one backend can go on from another's runs."""
+        if self.backends[member] == self.backends[self.leader()]:
+            self.backends[member] = "reference" if self.backends[member] == "cpu" else "cpu"
+
     def newest_cut(self, member):
         runs = RUN.findall(self.text(member, "server"))
         return int(runs[-1][0]) if runs else 0
@@ -236,6 +242,7 @@ def main():
             cluster.wait_for_runs(3)
             time.sleep(max(0.0, killed + LIVENESS_SECONDS - time.monotonic()))
             print(f"starting member {leader} again")
+            cluster.vary_backend(leader)
             log = cluster.start_member(leader)
             cluster.wait("member running", lambda: "serving replay" in log.read_text())
             cluster.start_applications(leader)
