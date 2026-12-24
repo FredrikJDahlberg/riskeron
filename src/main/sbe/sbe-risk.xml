@@ -1,0 +1,198 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!--
+    riskeron's messages, payloadId 8 in riskeron's topology. After a change run tools/generate_codecs.sh and commit the
+    codecs with it. Changes only add: new fields at the end of a block with sinceVersion, and a higher version here.
+
+    Prices are per unit; rates, yields and volatilities are per year, as fractions. A quantity is signed, negative is
+    short. Times are nanoseconds since 1970 of cluster time.
+-->
+<sbe:messageSchema xmlns:sbe="http://fixprotocol.io/2016/sbe"
+                   package="org.limitless.riskeron.sbe"
+                   id="260"
+                   version="2"
+                   semanticVersion="1.0"
+                   description="Inputs and results of the risk engine"
+                   byteOrder="littleEndian">
+    <types>
+        <composite name="messageHeader">
+            <type name="blockLength" primitiveType="uint16"/>
+            <type name="templateId" primitiveType="uint16"/>
+            <type name="schemaId" primitiveType="uint16"/>
+            <type name="version" primitiveType="uint16"/>
+        </composite>
+        <composite name="groupSizeEncoding">
+            <type name="blockLength" primitiveType="uint16"/>
+            <type name="numInGroup" primitiveType="uint16"/>
+        </composite>
+        <type name="BackendName" primitiveType="char" length="16" characterEncoding="US-ASCII"/>
+        <enum name="InstrumentKind" encodingType="uint8">
+            <validValue name="UNDERLYING">0</validValue>
+            <validValue name="CALL">1</validValue>
+            <validValue name="PUT">2</validValue>
+        </enum>
+        <enum name="Scope" encodingType="uint8">
+            <validValue name="ACCOUNT">0</validValue>
+            <validValue name="BOOK">1</validValue>
+        </enum>
+        <enum name="RunStatus" encodingType="uint8">
+            <validValue name="COMPLETED">0</validValue>
+            <validValue name="FAILED" description="The inputs cannot be computed; the run has no results">1</validValue>
+        </enum>
+        <enum name="QueryStatus" encodingType="uint8">
+            <validValue name="OK">0</validValue>
+            <validValue name="NO_RESULT" description="No run has completed yet">1</validValue>
+            <validValue name="UNKNOWN_ACCOUNT" description="The last completed run has no such account">2</validValue>
+        </enum>
+        <enum name="CheckStatus" encodingType="uint8" sinceVersion="2">
+            <validValue name="OK">0</validValue>
+            <validValue name="NO_RESULT" description="The inputs are incomplete, or cannot be computed">1</validValue>
+            <validValue name="UNKNOWN_INSTRUMENT">2</validValue>
+            <validValue name="NO_SHOCK" description="The scenario set lacks the instrument's underlying">3</validValue>
+        </enum>
+    </types>
+
+    <!-- Inputs. An unusable one is skipped by every replica alike. -->
+
+    <!-- Defines an instrument, or redefines it. An UNDERLYING ignores strike and expiry. -->
+    <sbe:message name="InstrumentDefinition" id="1">
+        <field name="instrumentId" id="1" type="uint32"/>
+        <field name="underlyingId" id="2" type="uint32"/>
+        <field name="strike" id="3" type="double"/>
+        <field name="multiplier" id="4" type="double"/>
+        <field name="expiryNs" id="5" type="int64"/>
+        <field name="kind" id="6" type="InstrumentKind"/>
+    </sbe:message>
+
+    <sbe:message name="MarketData" id="2">
+        <field name="underlyingId" id="1" type="uint32"/>
+        <field name="spot" id="2" type="double"/>
+        <field name="volatility" id="3" type="double"/>
+        <field name="rate" id="4" type="double"/>
+        <field name="dividendYield" id="5" type="double"/>
+    </sbe:message>
+
+    <!-- Defines the scenarios, and how often to run them. It replaces the set in use once its correlations, if any,
+         have all arrived. -->
+    <sbe:message name="ScenarioSet" id="3">
+        <field name="seed" id="1" type="uint64"/>
+        <field name="setId" id="2" type="uint32"/>
+        <field name="scenarioCount" id="3" type="uint32"/>
+        <field name="runIntervalMs" id="4" type="uint32" description="At least this much cluster time between cuts"/>
+        <field name="correlationCount" id="5" type="uint32"
+               description="0 for independent factors, else f(f - 1)/2 for the f factors: two per underlying"/>
+        <group name="shocks" id="6" dimensionType="groupSizeEncoding">
+            <field name="underlyingId" id="7" type="uint32"/>
+            <field name="spot" id="8" type="double" description="Standard deviation of the log return of spot"/>
+            <field name="volatility" id="9" type="double" description="And of the log change of volatility"/>
+        </group>
+    </sbe:message>
+
+    <!-- Part of the correlations of the ScenarioSet before it: the lower triangle, row by row, without the diagonal.
+         The factors are every spot, then every volatility, in the order of shocks. The parts come in order. -->
+    <sbe:message name="ScenarioCorrelation" id="4">
+        <field name="setId" id="1" type="uint32"/>
+        <field name="firstIndex" id="2" type="uint32"/>
+        <group name="values" id="3" dimensionType="groupSizeEncoding">
+            <field name="correlation" id="4" type="double"/>
+        </group>
+    </sbe:message>
+
+    <!-- For an instrument already defined. -->
+    <sbe:message name="Fill" id="5">
+        <field name="fillId" id="1" type="uint64"/>
+        <field name="quantity" id="2" type="int64"/>
+        <field name="price" id="3" type="double"/>
+        <field name="accountId" id="4" type="uint32"/>
+        <field name="instrumentId" id="5" type="uint32"/>
+    </sbe:message>
+
+    <!-- A run: Started, a RiskResult for each account and one for the book, Completed. Its results count once it is
+         completed, and another RiskRunStarted discards a run that is not. A cut is the clusterSeqNo of the last input
+         the run takes in. -->
+
+    <sbe:message name="RiskRunStarted" id="6">
+        <field name="cut" id="1" type="int64"/>
+        <field name="valuationTimeNs" id="2" type="int64"/>
+        <field name="scenarioSetId" id="3" type="uint32"/>
+        <field name="modelVersion" id="4" type="uint16"/>
+        <field name="backend" id="5" type="BackendName"/>
+    </sbe:message>
+
+    <!-- In money. Losses are positive. Delta is the value of the equivalent position in the underlyings; gamma its
+         change when every spot rises 1 %; vega is per volatility point; theta per calendar day. -->
+    <sbe:message name="RiskResult" id="7">
+        <field name="cut" id="1" type="int64"/>
+        <field name="valueAtRisk99" id="2" type="double"/>
+        <field name="expectedShortfall975" id="3" type="double"/>
+        <field name="value" id="4" type="double"/>
+        <field name="delta" id="5" type="double"/>
+        <field name="gamma" id="6" type="double"/>
+        <field name="vega" id="7" type="double"/>
+        <field name="theta" id="8" type="double"/>
+        <field name="accountId" id="9" type="uint32" description="0 for the book"/>
+        <field name="scope" id="10" type="Scope"/>
+    </sbe:message>
+
+    <sbe:message name="RiskRunCompleted" id="8">
+        <field name="cut" id="1" type="int64"/>
+        <field name="resultCount" id="2" type="uint32"/>
+        <field name="status" id="3" type="RunStatus"/>
+    </sbe:message>
+
+    <!-- Answered from the last run completed before the query. -->
+    <sbe:message name="RiskQuery" id="9">
+        <field name="correlationId" id="1" type="uint64"/>
+        <field name="accountId" id="2" type="uint32" description="Ignored for the book"/>
+        <field name="scope" id="3" type="Scope"/>
+    </sbe:message>
+
+    <!-- Sent under the query's sourceId and connectionId. The figures and the run's fields are 0 unless status is OK. -->
+    <sbe:message name="RiskQueryReply" id="10">
+        <field name="querySeqNo" id="1" type="int64" description="The query's clusterSeqNo"/>
+        <field name="correlationId" id="2" type="uint64"/>
+        <field name="cut" id="3" type="int64"/>
+        <field name="valuationTimeNs" id="4" type="int64"/>
+        <field name="valueAtRisk99" id="5" type="double"/>
+        <field name="expectedShortfall975" id="6" type="double"/>
+        <field name="value" id="7" type="double"/>
+        <field name="delta" id="8" type="double"/>
+        <field name="gamma" id="9" type="double"/>
+        <field name="vega" id="10" type="double"/>
+        <field name="theta" id="11" type="double"/>
+        <field name="accountId" id="12" type="uint32"/>
+        <field name="scope" id="13" type="Scope"/>
+        <field name="status" id="14" type="QueryStatus"/>
+    </sbe:message>
+
+    <!-- Asks what a trade would do to its account's risk. The trade is not made. An account without positions is one
+         that is empty. -->
+    <sbe:message name="TradeCheck" id="11" sinceVersion="2">
+        <field name="correlationId" id="1" type="uint64"/>
+        <field name="quantity" id="2" type="int64" description="The change of the position, negative for a sale"/>
+        <field name="accountId" id="3" type="uint32"/>
+        <field name="instrumentId" id="4" type="uint32"/>
+    </sbe:message>
+
+    <!-- Sent under the check's sourceId and connectionId. Prices are those of the cut; positions include every fill
+         before the check, and maybe some after it. The cut may be one that has no run. Value and Greeks are the trade's own. The figures, the cut and its
+         time are 0 unless status is OK. -->
+    <sbe:message name="TradeCheckReply" id="12" sinceVersion="2">
+        <field name="checkSeqNo" id="1" type="int64" description="The check's clusterSeqNo"/>
+        <field name="correlationId" id="2" type="uint64"/>
+        <field name="cut" id="3" type="int64"/>
+        <field name="valuationTimeNs" id="4" type="int64"/>
+        <field name="quantity" id="5" type="int64"/>
+        <field name="valueAtRisk99Before" id="6" type="double"/>
+        <field name="expectedShortfall975Before" id="7" type="double"/>
+        <field name="valueAtRisk99After" id="8" type="double"/>
+        <field name="expectedShortfall975After" id="9" type="double"/>
+        <field name="value" id="10" type="double"/>
+        <field name="delta" id="11" type="double"/>
+        <field name="gamma" id="12" type="double"/>
+        <field name="vega" id="13" type="double"/>
+        <field name="theta" id="14" type="double"/>
+        <field name="accountId" id="15" type="uint32"/>
+        <field name="instrumentId" id="16" type="uint32"/>
+        <field name="status" id="17" type="CheckStatus"/>
+    </sbe:message>
+</sbe:messageSchema>

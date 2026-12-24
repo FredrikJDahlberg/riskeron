@@ -1,0 +1,180 @@
+#include "org/limitless/riskeron/server/SyntheticFeed.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
+
+#include "org/limitless/riskeron/Random.hpp"
+#include "org/limitless/riskeron/server/Codec.hpp"
+
+namespace org::limitless::riskeron::server {
+
+namespace {
+
+constexpr std::size_t MAX_UNDERLYINGS = 400;
+constexpr std::size_t CORRELATIONS_PER_MESSAGE = 1'000;
+constexpr std::uint64_t MESSAGES_PER_FILL = 10; // once the portfolio is there
+
+sbe::InstrumentKind::Value kindOf(const InstrumentType type)
+{
+    switch (type)
+    {
+        case InstrumentType::Call:
+            return sbe::InstrumentKind::CALL;
+        case InstrumentType::Put:
+            return sbe::InstrumentKind::PUT;
+        case InstrumentType::Underlying:
+            break;
+    }
+    return sbe::InstrumentKind::UNDERLYING;
+}
+
+} // namespace
+
+SyntheticFeed::SyntheticFeed(const SyntheticSize& size, const std::uint64_t seed, const std::uint32_t runIntervalMs) :
+  m_seed(seed),
+  m_runIntervalMs(runIntervalMs),
+  m_inputs(syntheticInputs(size, seed))
+{
+    if (size.underlyings > MAX_UNDERLYINGS)
+    {
+        throw std::invalid_argument("too many underlyings for a ScenarioSet message");
+    }
+    const std::size_t factors = 2 * std::size_t{ size.underlyings };
+    for (std::size_t row = 1; row < factors; ++row)
+    {
+        const auto start = m_inputs.scenarios.correlation.begin() + static_cast<std::ptrdiff_t>(row * factors);
+        m_triangle.insert(m_triangle.end(), start, start + static_cast<std::ptrdiff_t>(row));
+    }
+    m_correlationParts = (m_triangle.size() + CORRELATIONS_PER_MESSAGE - 1) / CORRELATIONS_PER_MESSAGE;
+}
+
+std::uint64_t SyntheticFeed::setupCount() const
+{
+    return m_inputs.portfolio.instruments.size() + 1 + m_correlationParts + m_inputs.market.size() +
+           m_inputs.portfolio.positions.size();
+}
+
+std::vector<char> SyntheticFeed::message(const std::uint64_t index, const std::int64_t baseTimeNs) const
+{
+    const auto& [accountCount, instruments, positions] = m_inputs.portfolio;
+    std::uint64_t i = index;
+    if (i < instruments.size())
+    {
+        const auto& instrument = instruments[i];
+        return encoded<sbe::InstrumentDefinition>([&](sbe::InstrumentDefinition& message) {
+            message.instrumentId(static_cast<std::uint32_t>(i + 1))
+                .underlyingId(instrument.underlying + 1)
+                .strike(instrument.strike)
+                .multiplier(instrument.multiplier)
+                .expiryNs(baseTimeNs + std::llround(instrument.expiryYears * 365 * 24 * 3600) * 1'000'000'000)
+                .kind(kindOf(instrument.type));
+        });
+    }
+    i -= instruments.size();
+    if (i == 0)
+    {
+        return scenarioSet();
+    }
+    i -= 1;
+    if (i < m_correlationParts)
+    {
+        return correlations(i);
+    }
+    i -= m_correlationParts;
+    if (i < m_inputs.market.size())
+    {
+        return marketData(static_cast<std::uint32_t>(i), 1.0);
+    }
+    i -= m_inputs.market.size();
+    if (i < positions.size())
+    {
+        return fill(index, positions[i].account, positions[i].instrument, positions[i].quantity);
+    }
+    i -= positions.size();
+
+    // From here on prices move around where they started, with a fill now and then.
+    const auto random = philox({ static_cast<std::uint32_t>(i), static_cast<std::uint32_t>(i >> 32), 0, 2 },
+                               { static_cast<std::uint32_t>(m_seed), static_cast<std::uint32_t>(m_seed >> 32) });
+    if (i % MESSAGES_PER_FILL == MESSAGES_PER_FILL - 1 && accountCount > 0)
+    {
+        const std::int64_t lots = 1 + random[2] % 10;
+        return fill(index, random[0] % accountCount, static_cast<std::uint32_t>(random[1] % instruments.size()),
+                    random[3] % 2 == 0 ? lots : -lots);
+    }
+    return marketData(static_cast<std::uint32_t>(i % m_inputs.market.size()),
+                      std::exp(0.02 * (random[0] * 0x1p-32 - 0.5)));
+}
+
+std::vector<char> SyntheticFeed::tradeCheck(const std::uint64_t index, const std::uint64_t correlationId) const
+{
+    const auto& portfolio = m_inputs.portfolio;
+    return encoded<sbe::TradeCheck>([&](sbe::TradeCheck& message) {
+        message.correlationId(correlationId)
+            .quantity(index % 2 == 0 ? 10 : -10)
+            .accountId(accountId(static_cast<std::uint32_t>(index % std::max(portfolio.accountCount, 1u))))
+            .instrumentId(static_cast<std::uint32_t>(index % portfolio.instruments.size() + 1));
+    });
+}
+
+std::vector<char> SyntheticFeed::scenarioSet() const
+{
+    const auto& definition = m_inputs.scenarios;
+    return encoded<sbe::ScenarioSet>([&](sbe::ScenarioSet& message) {
+        message.seed(definition.seed)
+            .setId(definition.id)
+            .scenarioCount(definition.count)
+            .runIntervalMs(m_runIntervalMs)
+            .correlationCount(static_cast<std::uint32_t>(m_triangle.size()));
+        auto& shocks = message.shocksCount(static_cast<std::uint16_t>(definition.shocks.size()));
+        for (std::size_t i = 0; i < definition.shocks.size(); ++i)
+        {
+            shocks.next()
+                .underlyingId(static_cast<std::uint32_t>(i + 1))
+                .spot(definition.shocks[i].spot)
+                .volatility(definition.shocks[i].volatility);
+        }
+    });
+}
+
+std::vector<char> SyntheticFeed::correlations(const std::size_t part) const
+{
+    const std::size_t offset = part * CORRELATIONS_PER_MESSAGE;
+    const std::size_t count = std::min(CORRELATIONS_PER_MESSAGE, m_triangle.size() - offset);
+    return encoded<sbe::ScenarioCorrelation>([&](sbe::ScenarioCorrelation& message) {
+        message.setId(m_inputs.scenarios.id).firstIndex(static_cast<std::uint32_t>(offset));
+        auto& values = message.valuesCount(static_cast<std::uint16_t>(count));
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            values.next().correlation(m_triangle[offset + i]);
+        }
+    });
+}
+
+std::vector<char> SyntheticFeed::marketData(const std::uint32_t underlying, const double spotFactor) const
+{
+    const auto& market = m_inputs.market[underlying];
+    return encoded<sbe::MarketData>([&](sbe::MarketData& message) {
+        message.underlyingId(underlying + 1)
+            .spot(market.spot * spotFactor)
+            .volatility(market.volatility)
+            .rate(market.rate)
+            .dividendYield(market.dividendYield);
+    });
+}
+
+std::vector<char> SyntheticFeed::fill(const std::uint64_t index, const std::uint32_t account,
+                                      const std::uint32_t instrument, const std::int64_t quantity) const
+{
+    const auto& traded = m_inputs.portfolio.instruments[instrument];
+    return encoded<sbe::Fill>([&](sbe::Fill& message) {
+        message.fillId(index)
+            .quantity(quantity)
+            // Risk does not depend on it. The spot stands in for an option's price, which nobody has computed.
+            .price(m_inputs.market[traded.underlying].spot)
+            .accountId(accountId(account))
+            .instrumentId(instrument + 1);
+    });
+}
+
+} // namespace org::limitless::riskeron::server

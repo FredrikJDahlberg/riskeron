@@ -1,0 +1,134 @@
+#pragma once
+
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <span>
+#include <vector>
+
+#include "org/limitless/riskeron/server/RiskState.hpp"
+#include "org/limitless/riskeron/server/RiskWorker.hpp"
+
+namespace org::limitless::riskeron::server {
+
+/** Changes whenever the same inputs can give other figures by more than rounding. */
+inline constexpr std::uint16_t MODEL_VERSION = 1;
+
+/** A sequenced message, valid only during the call it is passed to. */
+struct LogMessage
+{
+    std::int64_t clusterSeqNo = 0;
+    std::int32_t sourceId = 0;
+    std::int32_t connectionId = 0;
+    std::uint16_t groupMask = 0;
+    std::span<const char> bytes; // with its SBE message header
+};
+
+struct CheckAnswer
+{
+    enum class Status : std::uint8_t
+    {
+        Ok,
+        NoResult,
+        UnknownInstrument,
+        NoShock
+    };
+
+    Status status = Status::NoResult;
+    std::int64_t cut = 0;
+    std::int64_t valuationTimeNs = 0;
+    TradeImpact impact;
+};
+
+/** The way to the log. Both return false if the message was not taken and is to be offered again. */
+class LogPublisher
+{
+  public:
+    virtual ~LogPublisher() = default;
+
+    virtual bool publish(std::span<const char> message) = 0;
+    virtual bool reply(const Requester& requester, std::span<const char> message) = 0;
+};
+
+/**
+ * One replica of the risk server, without its connection to the cluster. Every replica applies the log to a RiskState.
+ * The leader's also has the newest cut computed, publishes the run, and answers queries.
+ *
+ * What the leader has sent is remembered only here, and forgotten when it loses the lead: the next leader sends
+ * whatever the log then lacks. Single-threaded, but for the worker's own thread.
+ */
+class RiskServer
+{
+  public:
+    /**
+     * @param sourceId the server's own; runs from others are skipped
+     * @param worker   and publisher: must outlive this
+     */
+    RiskServer(std::int32_t sourceId, Worker& worker, LogPublisher& publisher);
+
+    // From the log, in its order.
+
+    void onMessage(const LogMessage& message);
+    void onTime(std::int64_t clusterTimeNs);
+
+    void onLeadershipChanged(bool leading);
+
+    /** Does what the leader has to do. @return how much was done, 0 for nothing */
+    int doWork();
+
+    // Snapshots.
+
+    static constexpr std::uint32_t SNAPSHOT_FORMAT = 2;
+
+    /** Writes the record with this index. @return its length, or 0 after the last */
+    std::int32_t onSnapshot(std::span<std::uint8_t> buffer, std::int32_t recordIndex);
+    void onRestore(std::span<const std::uint8_t> record, std::int32_t recordIndex);
+
+    [[nodiscard]] const RiskState& state() const
+    {
+        return m_state;
+    }
+
+    /** Messages skipped because they were malformed or unusable. Local to this process: a restart starts at 0. */
+    [[nodiscard]] std::uint64_t skipped() const
+    {
+        return m_skipped;
+    }
+
+  private:
+    bool apply(const LogMessage& message);
+    void encode(const RunOutput& output);
+    int answerCheck();
+
+    // Nothing while it has to wait for a TradeChecker, which it asks for if none is on its way.
+    std::optional<CheckAnswer> answerTo(const TradeCheck& check);
+    [[nodiscard]] bool isCheckerOutdated() const;
+
+    static constexpr std::int64_t NOTHING = std::numeric_limits<std::int64_t>::min();
+
+    std::int32_t m_sourceId;
+    Worker& m_worker;
+    LogPublisher& m_publisher;
+    RiskState m_state;
+    std::uint64_t m_skipped = 0;
+    std::int64_t m_clusterTimeNs = 0; // 0 until the first heartbeat, also after a restore
+
+    // The leader's.
+    bool m_leading = false;
+    std::uint64_t m_term = 0;                // counts changes of the lead, to tell what was computed before one
+    std::int64_t m_submittedCut = NOTHING;   // newest cut given to the worker in this term
+    std::int64_t m_repliedQuery = NOTHING;   // newest query answered in this term
+    std::vector<std::vector<char>> m_outbox; // the messages of a run
+    std::size_t m_sent = 0;                  // how many of them are published
+
+    std::int64_t m_repliedCheck = NOTHING;   // newest trade check answered in this term
+    std::unique_ptr<TradeChecker> m_checker; // of the newest cut computed in this term
+    bool m_isCheckerNew = false;             // it has answered nothing yet
+    bool m_isCheckerDue = false;             // one was asked for, for checks alone
+    bool m_checkerFailed = false;            // and could not be made
+
+    std::vector<std::uint8_t> m_snapshot; // being written or restored
+};
+
+} // namespace org::limitless::riskeron::server

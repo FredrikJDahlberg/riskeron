@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+    riskeron on a cluster of its own, with the synthetic feed. Load it once, into a new cluster:
+
+      clusterctl.sh load-topology deploy/topology.xml
+
+    A deployment that has more than riskeron puts these rows into its own document. The ids are riskeron's defaults:
+    sourceId 20 for risk_server, 21 for risk_feed, payloadId 8 for sbe-risk.xml.
+-->
+<topology xmlns="http://limitless.org/seqeron/topology/1">
+    <groups>
+        <group name="risk" id="1"/>
+    </groups>
+    <gateways>
+        <gateway name="RISK-FEED-A" id="20" sourceId="21" rank="0" group="risk" snapshot="true"
+                 description="riskeron risk_feed"/>
+        <gateway name="RISK-FEED-B" id="21" sourceId="21" rank="1" group="risk" snapshot="true"
+                 description="riskeron risk_feed standby"/>
+    </gateways>
+    <applications>
+        <application name="RISK-SERVER" sourceId="20" group="risk" snapshot="true"
+                     description="riskeron risk_server, a replica on every member"/>
+    </applications>
+    <protocols>
+        <protocol payloadId="8" version="2" name="risk" description="riskeron sbe-risk.xml"/>
+    </protocols>
+    <!-- Seconds of cluster time. A round also compares the replicas, and fences one that differs. -->
+    <snapshots interval="60"/>
+</topology>

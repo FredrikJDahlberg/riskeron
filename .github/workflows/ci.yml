@@ -1,0 +1,50 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: x86_64 GCC AVX2, runner: ubuntu-24.04, cxx: g++, options: -DRISKERON_ARCH=x86-64-v3 }
+          - { name: x86_64 Clang AVX2, runner: ubuntu-24.04, cxx: clang++, options: -DRISKERON_ARCH=x86-64-v3 }
+          - { name: x86_64 GCC baseline, runner: ubuntu-24.04, cxx: g++, options: "" }
+          - { name: arm64 GCC NEON, runner: ubuntu-24.04-arm, cxx: g++, options: "" }
+          - { name: arm64 Clang sanitizers, runner: ubuntu-24.04-arm, cxx: clang++, options: -DRISKERON_SANITIZE=ON }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} ${{ matrix.options }}
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Test
+        run: ctest --test-dir build --output-on-failure --parallel 4
+
+  server:
+    name: risk server on a cluster
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      SEQERON: 0.20.0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 21 }
+      - name: Build
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DRISKERON_BUILD_SERVER=ON -DRISKERON_BUILD_TESTS=OFF
+          cmake --build build --parallel --target risk_server risk_feed
+      - name: Check the codecs
+        run: tools/generate_codecs.sh "$(find build -name 'sbe-all-*.jar' | head -1)" --check
+      - name: Fail over
+        run: |
+          curl -fsSLO "https://github.com/FredrikJDahlberg/seqeron/releases/download/v$SEQERON/seqeron-$SEQERON-uber.jar"
+          src/test/scripts/cluster_test.py --build build --jar "seqeron-$SEQERON-uber.jar"

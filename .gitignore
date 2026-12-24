@@ -1,0 +1,8 @@
+cmake-build-*/
+build*/
+compile_commands.json
+.idea/
+.cache/
+Testing/
+__pycache__/
+.venv/
