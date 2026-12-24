@@ -2,6 +2,8 @@
 
 # riskeron
 
+[![License](https://img.shields.io/badge/license-Apache--2.0-green)](LICENSE)
+
 Portfolio risk for stocks and European options: every position is revalued under thousands of market scenarios, and each account
 gets its 99 % value at risk, 97.5 % expected shortfall and Greeks. For equity books there are also historical
 scenarios, stress tests, sector and factor exposures, and a pre-trade check. C++20, for Linux and macOS.
@@ -174,4 +176,16 @@ written beforehand by `tools/quantlib_reference.py`, so the tests do not need Qu
 
 ## License
 
-Apache License 2.0, see [LICENSE](LICENSE).
+Copyright 2026 Fredrik Dahlberg
+
+Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance with
+the License. You may obtain a copy of the License at
+
+https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on
+an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
+specific language governing permissions and limitations under the License.
+
+[NOTICE](NOTICE) records the copyright, and §4(d) of the License obliges anyone redistributing riskeron to carry it
+forward.
