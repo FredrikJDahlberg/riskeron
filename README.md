@@ -61,6 +61,26 @@ The shares add up to the expected shortfall. Without the account at the end they
 the error of sampling, not of the model. With fewer than 368 scenarios, such as a year of daily returns, it has no upper
 bound. The [risk server](#risk-server) offers neither yet.
 
+### Was it right?
+
+A backtest replays history: the value at risk of each day, from what was known then, against what the portfolio made
+until the next. Of the days, 1 % should have lost more.
+
+```cpp
+// The market of each day, of your own data. Here the scenarios are the moves of the 500 days before.
+const std::vector<Market> history = ...;
+const BacktestReport report = backtest(backend, portfolio, history, 500, [](const std::span<const Market> past) {
+    return pastMoves(past.last(501));
+});
+report.book.breaches.size();     // to compare with expectedBreaches
+report.book.probabilityOfAsMany; // of a right model; small if the risk is understated
+report.book.zone;                // green, yellow or red, as the Basel committee has it
+```
+
+The portfolio is held as it is, and only the market moves: time decay and trading are left out. With figures of your own
+for each day, `backtest(days)` judges those. It takes many days to tell: 250 of them have 2.5 breaches on average, and
+none at all once in 12 times. The risk server does not offer it.
+
 ### Equities
 
 A stock is an `InstrumentType::Underlying`. These work with any backend, for stocks and options together:

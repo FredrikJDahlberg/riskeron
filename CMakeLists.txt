@@ -34,6 +34,7 @@ set(MAIN_PATH src/main/cpp/org/limitless/riskeron)
 set(TEST_PATH src/test/cpp/org/limitless/riskeron)
 
 add_library(riskeron STATIC
+        ${MAIN_PATH}/Backtest.cpp
         ${MAIN_PATH}/BlackScholes.cpp
         ${MAIN_PATH}/EquityExposure.cpp
         ${MAIN_PATH}/FastCpuBackend.cpp
@@ -118,6 +119,7 @@ if(RISKERON_BUILD_TESTS)
     include(GoogleTest)
     add_executable(riskeron_tests
             ${TEST_PATH}/BackendTest.cpp
+            ${TEST_PATH}/BacktestTest.cpp
             ${TEST_PATH}/BlackScholesTest.cpp
             ${TEST_PATH}/EquityExposureTest.cpp
             ${TEST_PATH}/KernelTest.cpp

@@ -1,13 +1,13 @@
 #include "org/limitless/riskeron/RiskEngine.hpp"
 
 #include <algorithm>
-#include <cmath>
 #include <functional>
 #include <limits>
 #include <numeric>
 #include <stdexcept>
 
 #include "org/limitless/riskeron/BlackScholes.hpp"
+#include "org/limitless/riskeron/detail/Binomial.hpp"
 
 namespace org::limitless::riskeron {
 
@@ -47,15 +47,13 @@ LossInterval valueAtRiskInterval(const std::span<const double> pnl)
     // How many losses exceed the true value at risk is binomial. The k-th largest loss is above it if at least k do.
     constexpr double TAIL = 0.01;
     constexpr double ERROR = 0.025; // on either side
-    const auto count = static_cast<double>(pnl.size());
-    std::size_t upperRank = 0; // 0 is none
+    std::size_t upperRank = 0;      // 0 is none
     std::size_t lowerRank = 0;
-    // In logarithms, because the first probabilities underflow with many outcomes.
-    double logProbability = count * std::log1p(-TAIL);
+    detail::BinomialProbabilities probabilities(pnl.size(), TAIL);
     double cumulative = 0.0;
     for (std::size_t exceeding = 0; exceeding < pnl.size(); ++exceeding)
     {
-        cumulative += std::exp(logProbability);
+        cumulative += probabilities.next();
         lowerRank = exceeding + 1;
         if (cumulative <= ERROR)
         {
@@ -65,8 +63,6 @@ LossInterval valueAtRiskInterval(const std::span<const double> pnl)
         {
             break;
         }
-        const auto k = static_cast<double>(exceeding);
-        logProbability += std::log((count - k) / (k + 1.0) * (TAIL / (1.0 - TAIL)));
     }
 
     std::vector<double> worst(lowerRank);
