@@ -51,6 +51,13 @@ class ScenarioSet
                                                  std::span<const double> spotReturns,
                                                  std::span<const double> volatilityFactors = {});
 
+    /**
+     * Some of these scenarios, in the order asked for, with exactly the same shocks. Their id is 0.
+     *
+     * @throws std::invalid_argument for no scenarios or an unknown one
+     */
+    [[nodiscard]] ScenarioSet select(std::span<const std::size_t> chosen) const;
+
     [[nodiscard]] std::uint32_t id() const noexcept
     {
         return m_id;

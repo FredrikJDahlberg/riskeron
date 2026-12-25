@@ -111,6 +111,26 @@ TEST(Scenarios, TakeGivenReturns)
     EXPECT_EQ(shocked.volatilityFactor(0)[1], 2.0);
 }
 
+TEST(Scenarios, SelectKeepsTheShocks)
+{
+    const ScenarioSet all({ .id = 3, .seed = 4, .count = 50, .shocks = { { 0.02, 0.05 }, { 0.03, 0.1 } } });
+    const std::vector<std::size_t> chosen{ 49, 7, 7 };
+    const auto some = all.select(chosen);
+    EXPECT_EQ(some.id(), 0u);
+    ASSERT_EQ(some.count(), 3u);
+    ASSERT_EQ(some.underlyingCount(), 2u);
+    for (std::size_t underlying = 0; underlying < 2; ++underlying)
+    {
+        for (std::size_t i = 0; i < chosen.size(); ++i)
+        {
+            EXPECT_EQ(some.spotLogReturn(underlying)[i], all.spotLogReturn(underlying)[chosen[i]]);
+            EXPECT_EQ(some.volatilityFactor(underlying)[i], all.volatilityFactor(underlying)[chosen[i]]);
+        }
+    }
+    EXPECT_THROW(static_cast<void>(all.select({})), std::invalid_argument);
+    EXPECT_THROW(static_cast<void>(all.select(std::vector<std::size_t>{ 50 })), std::invalid_argument);
+}
+
 TEST(Scenarios, RejectBadReturns)
 {
     const auto make = [](const std::size_t underlyings, const std::vector<double>& returns,

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -47,6 +48,36 @@ struct RiskReport
  * @throws std::invalid_argument without outcomes
  */
 [[nodiscard]] TailRisk tailRisk(std::span<const double> pnl);
+
+/** Bounds of a loss. The upper one is infinite if there are too few outcomes to give any. */
+struct LossInterval
+{
+    double lower = 0.0;
+    double upper = 0.0;
+};
+
+/**
+ * Where the 99 % value at risk would lie with endless scenarios, with a confidence of at least 95 %. The bounds are
+ * losses among the outcomes, such as the 81st and the 121st largest of 10,000, and assume nothing of how losses are
+ * distributed. Fewer than 368 outcomes give no upper bound.
+ *
+ * This is the error of sampling alone: it says nothing of whether the model is right. The outcomes have to be
+ * independent, which simulated ones are and those of past days only roughly.
+ *
+ * @throws std::invalid_argument without outcomes
+ */
+[[nodiscard]] LossInterval valueAtRiskInterval(std::span<const double> pnl);
+
+/**
+ * The outcomes whose mean loss is the expected shortfall of tailRisk(), as ascending indices. Of equal outcomes the
+ * first ones count.
+ *
+ * @throws std::invalid_argument without outcomes
+ */
+[[nodiscard]] std::vector<std::size_t> shortfallScenarios(std::span<const double> pnl);
+
+/** The profit of all accounts together in each scenario. */
+[[nodiscard]] std::vector<double> bookPnl(const PnlMatrix& pnl);
 
 /** Value and Greeks of each account, in double precision. */
 [[nodiscard]] std::vector<Exposure> exposures(const Portfolio& portfolio, const Market& market);

@@ -34,12 +34,14 @@ set(MAIN_PATH src/main/cpp/org/limitless/riskeron)
 set(TEST_PATH src/test/cpp/org/limitless/riskeron)
 
 add_library(riskeron STATIC
+        ${MAIN_PATH}/Backtest.cpp
         ${MAIN_PATH}/BlackScholes.cpp
         ${MAIN_PATH}/EquityExposure.cpp
         ${MAIN_PATH}/FastCpuBackend.cpp
         ${MAIN_PATH}/Model.cpp
         ${MAIN_PATH}/PreTradeRisk.cpp
         ${MAIN_PATH}/ReferenceBackend.cpp
+        ${MAIN_PATH}/RiskAttribution.cpp
         ${MAIN_PATH}/RiskEngine.cpp
         ${MAIN_PATH}/Scenarios.cpp
         ${MAIN_PATH}/Stress.cpp
@@ -117,11 +119,13 @@ if(RISKERON_BUILD_TESTS)
     include(GoogleTest)
     add_executable(riskeron_tests
             ${TEST_PATH}/BackendTest.cpp
+            ${TEST_PATH}/BacktestTest.cpp
             ${TEST_PATH}/BlackScholesTest.cpp
             ${TEST_PATH}/EquityExposureTest.cpp
             ${TEST_PATH}/KernelTest.cpp
             ${TEST_PATH}/PreTradeRiskTest.cpp
             ${TEST_PATH}/QuantLibTest.cpp
+            ${TEST_PATH}/RiskAttributionTest.cpp
             ${TEST_PATH}/RiskEngineTest.cpp
             ${TEST_PATH}/ScenariosTest.cpp
             ${TEST_PATH}/StressTest.cpp
