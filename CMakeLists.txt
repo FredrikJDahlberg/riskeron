@@ -40,6 +40,7 @@ add_library(riskeron STATIC
         ${MAIN_PATH}/Model.cpp
         ${MAIN_PATH}/PreTradeRisk.cpp
         ${MAIN_PATH}/ReferenceBackend.cpp
+        ${MAIN_PATH}/RiskAttribution.cpp
         ${MAIN_PATH}/RiskEngine.cpp
         ${MAIN_PATH}/Scenarios.cpp
         ${MAIN_PATH}/Stress.cpp
@@ -122,6 +123,7 @@ if(RISKERON_BUILD_TESTS)
             ${TEST_PATH}/KernelTest.cpp
             ${TEST_PATH}/PreTradeRiskTest.cpp
             ${TEST_PATH}/QuantLibTest.cpp
+            ${TEST_PATH}/RiskAttributionTest.cpp
             ${TEST_PATH}/RiskEngineTest.cpp
             ${TEST_PATH}/ScenariosTest.cpp
             ${TEST_PATH}/StressTest.cpp

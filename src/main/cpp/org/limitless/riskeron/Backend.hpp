@@ -15,9 +15,15 @@ class PnlMatrix
 {
   public:
     PnlMatrix(const std::size_t accountCount, const std::size_t scenarioCount) :
+      m_accountCount(accountCount),
       m_scenarioCount(scenarioCount),
       m_values(accountCount * scenarioCount, 0.0)
     {}
+
+    [[nodiscard]] std::size_t accountCount() const noexcept
+    {
+        return m_accountCount;
+    }
 
     [[nodiscard]] std::size_t scenarioCount() const noexcept
     {
@@ -35,6 +41,7 @@ class PnlMatrix
     }
 
   private:
+    std::size_t m_accountCount;
     std::size_t m_scenarioCount;
     std::vector<double> m_values;
 };

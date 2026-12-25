@@ -44,6 +44,23 @@ report.accounts[0].tail.valueAtRisk99;
 
 `syntheticInputs()` makes up a portfolio, market and scenario definition of any size.
 
+### How sure, and because of what
+
+```cpp
+const PnlMatrix pnl = computePnl(backend, portfolio, market, scenarios);
+const RiskReport report = summarize(pnl, portfolio, market); // the figures of computeRisk()
+
+// Where the value at risk would lie with endless scenarios, with a confidence of 95 %.
+const LossInterval interval = valueAtRiskInterval(pnl.account(0)); // or bookPnl(pnl), for the book
+
+// What each position adds to the account's expected shortfall; negative for a hedge.
+const std::vector<double> shares = attributeShortfall(backend, portfolio, market, scenarios, pnl, 0);
+```
+
+The shares add up to the expected shortfall. Without the account at the end they are of the whole book's. The interval is
+the error of sampling, not of the model. With fewer than 368 scenarios, such as a year of daily returns, it has no upper
+bound. The [risk server](#risk-server) offers neither yet.
+
 ### Equities
 
 A stock is an `InstrumentType::Underlying`. These work with any backend, for stocks and options together:
@@ -83,6 +100,10 @@ the other functions of this section yet.
 - **Equity exposure:** the money equivalent of what is held in each underlying, options by their delta, netted per
   underlying before it is added up.
 - **Risk figures:** with 10,000 scenarios, the 100th largest loss and the mean of the 250 largest. Losses are positive.
+- **Confidence interval:** of the value at risk, from the ranks that the binomial distribution gives: the 81st and the
+  121st largest loss of 10,000.
+- **Attribution:** a position's share of the expected shortfall is its mean loss in the scenarios that the shortfall is
+  the mean of. Only those are revalued again.
 
 The figures are estimates from a simple model, for study and engineering, and not for regulatory use.
 

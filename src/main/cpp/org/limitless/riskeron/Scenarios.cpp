@@ -169,4 +169,35 @@ ScenarioSet ScenarioSet::fromReturns(const std::uint32_t id, const std::size_t u
     return result;
 }
 
+ScenarioSet ScenarioSet::select(const std::span<const std::size_t> chosen) const
+{
+    if (chosen.empty())
+    {
+        throw std::invalid_argument("a scenario set needs at least one scenario");
+    }
+    for (const std::size_t scenario : chosen)
+    {
+        if (scenario >= m_count)
+        {
+            throw std::invalid_argument("unknown scenario");
+        }
+    }
+    ScenarioSet result;
+    result.m_count = chosen.size();
+    result.m_underlyingCount = m_underlyingCount;
+    result.m_spotLogReturn.reserve(m_underlyingCount * chosen.size());
+    result.m_volatilityFactor.reserve(m_underlyingCount * chosen.size());
+    for (std::size_t underlying = 0; underlying < m_underlyingCount; ++underlying)
+    {
+        const auto logReturn = spotLogReturn(underlying);
+        const auto factor = volatilityFactor(underlying);
+        for (const std::size_t scenario : chosen)
+        {
+            result.m_spotLogReturn.push_back(logReturn[scenario]);
+            result.m_volatilityFactor.push_back(factor[scenario]);
+        }
+    }
+    return result;
+}
+
 } // namespace org::limitless::riskeron

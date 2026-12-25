@@ -35,6 +35,62 @@ TEST(TailRisk, HandlesFewOutcomes)
     EXPECT_THROW(static_cast<void>(tailRisk({})), std::invalid_argument);
 }
 
+// The ranks are those of exact integer arithmetic on the binomial distribution.
+TEST(ValueAtRiskInterval, HasTheRanksOfTheBinomialDistribution)
+{
+    const auto interval = [](const int count) {
+        std::vector<double> pnl; // the k-th largest loss is count + 1 - k
+        for (int i = 1; i <= count; ++i)
+        {
+            pnl.push_back(-static_cast<double>(i));
+        }
+        return valueAtRiskInterval(pnl);
+    };
+    EXPECT_EQ(interval(10'000).upper, 10'001.0 - 81.0);
+    EXPECT_EQ(interval(10'000).lower, 10'001.0 - 121.0);
+    EXPECT_EQ(interval(2'000).upper, 2'001.0 - 12.0);
+    EXPECT_EQ(interval(2'000).lower, 2'001.0 - 30.0);
+    EXPECT_EQ(interval(368).upper, 368.0);
+    EXPECT_EQ(interval(368).lower, 369.0 - 9.0);
+    EXPECT_TRUE(std::isinf(interval(367).upper));
+    EXPECT_EQ(interval(367).lower, 368.0 - 9.0);
+    EXPECT_EQ(interval(100).lower, 101.0 - 4.0);
+    EXPECT_TRUE(std::isinf(interval(1).upper));
+    EXPECT_EQ(interval(1).lower, 1.0);
+    EXPECT_THROW(static_cast<void>(valueAtRiskInterval({})), std::invalid_argument);
+    // So many that 0.99 to their power underflows.
+    const auto many = interval(1'000'000);
+    EXPECT_LT(many.lower, 990'001.0);
+    EXPECT_GT(many.upper, 990'001.0);
+    EXPECT_NEAR(many.upper - many.lower, 2.0 * 1.96 * std::sqrt(9'900.0), 3.0);
+}
+
+// Of 1,000 sets, 950 or a few more should have the true figure within their bounds. The limits are four standard
+// deviations of that number, 6.9, from 950, and from the 960 that whole ranks may make it.
+TEST(ValueAtRiskInterval, HoldsTheTrueFigureAsOftenAsItSays)
+{
+    constexpr double TRUE_FIGURE = 2.3263478740408408 * 0.02;
+    int held = 0;
+    for (std::uint64_t seed = 1; seed <= 1'000; ++seed)
+    {
+        const ScenarioSet scenarios({ .seed = seed, .count = 2'000, .shocks = { { 0.02, 0.0 } } });
+        const auto interval = valueAtRiskInterval(scenarios.spotLogReturn(0));
+        held += interval.lower <= TRUE_FIGURE && TRUE_FIGURE <= interval.upper ? 1 : 0;
+    }
+    EXPECT_GE(held, 922);
+    EXPECT_LE(held, 988);
+}
+
+TEST(TailRisk, NamesTheScenariosOfTheShortfall)
+{
+    std::vector<double> pnl(80, 1.0);
+    pnl[60] = -3.0;
+    pnl[5] = -2.0;
+    EXPECT_EQ(shortfallScenarios(pnl), (std::vector<std::size_t>{ 5, 60 }));
+    EXPECT_EQ(shortfallScenarios(std::vector(80, 1.0)), (std::vector<std::size_t>{ 0, 1 }));
+    EXPECT_THROW(static_cast<void>(shortfallScenarios({})), std::invalid_argument);
+}
+
 // A stock's loss is lognormal, so both figures have closed forms.
 TEST(RiskEngine, StockMatchesTheClosedForm)
 {

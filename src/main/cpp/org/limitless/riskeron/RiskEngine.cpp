@@ -1,7 +1,9 @@
 #include "org/limitless/riskeron/RiskEngine.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <functional>
+#include <limits>
 #include <numeric>
 #include <stdexcept>
 
@@ -9,20 +11,92 @@
 
 namespace org::limitless::riskeron {
 
-TailRisk tailRisk(const std::span<const double> pnl)
+namespace {
+
+void requireOutcomes(const std::span<const double> pnl)
 {
     if (pnl.empty())
     {
         throw std::invalid_argument("tail risk needs at least one outcome");
     }
+}
+
+std::size_t shortfallCountOf(const std::size_t outcomes)
+{
+    return (outcomes + 39) / 40;
+}
+
+} // namespace
+
+TailRisk tailRisk(const std::span<const double> pnl)
+{
+    requireOutcomes(pnl);
     const std::size_t varRank = (pnl.size() + 99) / 100;
-    const std::size_t shortfallCount = (pnl.size() + 39) / 40;
+    const std::size_t shortfallCount = shortfallCountOf(pnl.size());
 
     // The smallest outcomes first, up to the larger of the two ranks. Sorted, so the sum has one order.
     std::vector<double> worst(shortfallCount);
     std::partial_sort_copy(pnl.begin(), pnl.end(), worst.begin(), worst.end());
     const double sum = std::accumulate(worst.begin(), worst.end(), 0.0);
     return { -worst[varRank - 1], -sum / static_cast<double>(shortfallCount) };
+}
+
+LossInterval valueAtRiskInterval(const std::span<const double> pnl)
+{
+    requireOutcomes(pnl);
+    // How many losses exceed the true value at risk is binomial. The k-th largest loss is above it if at least k do.
+    constexpr double TAIL = 0.01;
+    constexpr double ERROR = 0.025; // on either side
+    const auto count = static_cast<double>(pnl.size());
+    std::size_t upperRank = 0; // 0 is none
+    std::size_t lowerRank = 0;
+    // In logarithms, because the first probabilities underflow with many outcomes.
+    double logProbability = count * std::log1p(-TAIL);
+    double cumulative = 0.0;
+    for (std::size_t exceeding = 0; exceeding < pnl.size(); ++exceeding)
+    {
+        cumulative += std::exp(logProbability);
+        lowerRank = exceeding + 1;
+        if (cumulative <= ERROR)
+        {
+            upperRank = exceeding + 1;
+        }
+        if (cumulative >= 1.0 - ERROR)
+        {
+            break;
+        }
+        const auto k = static_cast<double>(exceeding);
+        logProbability += std::log((count - k) / (k + 1.0) * (TAIL / (1.0 - TAIL)));
+    }
+
+    std::vector<double> worst(lowerRank);
+    std::partial_sort_copy(pnl.begin(), pnl.end(), worst.begin(), worst.end());
+    return { -worst[lowerRank - 1], upperRank != 0 ? -worst[upperRank - 1] : std::numeric_limits<double>::infinity() };
+}
+
+std::vector<std::size_t> shortfallScenarios(const std::span<const double> pnl)
+{
+    requireOutcomes(pnl);
+    std::vector<std::size_t> scenarios(pnl.size());
+    std::iota(scenarios.begin(), scenarios.end(), std::size_t{ 0 });
+    const auto end = scenarios.begin() + static_cast<std::ptrdiff_t>(shortfallCountOf(pnl.size()));
+    std::nth_element(scenarios.begin(), end - 1, scenarios.end(), [&](const std::size_t a, const std::size_t b) {
+        return pnl[a] != pnl[b] ? pnl[a] < pnl[b] : a < b;
+    });
+    scenarios.erase(end, scenarios.end());
+    std::sort(scenarios.begin(), scenarios.end());
+    return scenarios;
+}
+
+std::vector<double> bookPnl(const PnlMatrix& pnl)
+{
+    std::vector<double> book(pnl.scenarioCount(), 0.0);
+    for (std::size_t account = 0; account < pnl.accountCount(); ++account)
+    {
+        const auto accountPnl = pnl.account(account);
+        std::transform(book.begin(), book.end(), accountPnl.begin(), book.begin(), std::plus<>());
+    }
+    return book;
 }
 
 std::vector<Exposure> exposures(const Portfolio& portfolio, const Market& market)
@@ -65,20 +139,17 @@ RiskReport summarize(const PnlMatrix& pnl, const Portfolio& portfolio, const Mar
 
     RiskReport report;
     report.accounts.reserve(portfolio.accountCount);
-    std::vector<double> bookPnl(pnl.scenarioCount(), 0.0);
     for (std::size_t account = 0; account < portfolio.accountCount; ++account)
     {
-        const auto accountPnl = pnl.account(account);
         const auto& exposure = accountExposures[account];
-        report.accounts.push_back({ tailRisk(accountPnl), exposure });
-        std::transform(bookPnl.begin(), bookPnl.end(), accountPnl.begin(), bookPnl.begin(), std::plus<>());
+        report.accounts.push_back({ tailRisk(pnl.account(account)), exposure });
         report.book.exposure.value += exposure.value;
         report.book.exposure.delta += exposure.delta;
         report.book.exposure.gamma += exposure.gamma;
         report.book.exposure.vega += exposure.vega;
         report.book.exposure.theta += exposure.theta;
     }
-    report.book.tail = tailRisk(bookPnl);
+    report.book.tail = tailRisk(bookPnl(pnl));
     return report;
 }
 

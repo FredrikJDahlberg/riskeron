@@ -3,10 +3,13 @@
 #include <algorithm>
 #include <cmath>
 #include <memory>
+#include <numeric>
+#include <optional>
 #include <string>
 
 #include "org/limitless/riskeron/FastCpuBackend.hpp"
 #include "org/limitless/riskeron/ReferenceBackend.hpp"
+#include "org/limitless/riskeron/RiskAttribution.hpp"
 #include "org/limitless/riskeron/RiskEngine.hpp"
 #include "org/limitless/riskeron/Stress.hpp"
 #include "org/limitless/riskeron/SyntheticPortfolio.hpp"
@@ -100,6 +103,31 @@ TEST_P(SinglePrecisionBackend, MatchesTheReferenceOnSyntheticPortfolios)
 }
 
 // Every kind of option alone, scenario by scenario, including the ones that are hard in single precision.
+// The tolerances are the shortfall's own, of the account's gross. The backend picks its own worst scenarios, so that
+// the figures have to add up to its shortfall.
+TEST_P(SinglePrecisionBackend, AttributesTheWholeShortfall)
+{
+    const auto inputs = syntheticInputs({}, 4);
+    const auto& portfolio = inputs.portfolio;
+    const ScenarioSet scenarios(inputs.scenarios);
+    const auto pnl = computePnl(*m_backend, portfolio, inputs.market, scenarios);
+    const auto report = summarize(pnl, portfolio, inputs.market);
+    const auto check = [&](const std::optional<std::uint32_t> account, const double shortfall, const double gross) {
+        const auto shares = attributeShortfall(*m_backend, portfolio, inputs.market, scenarios, pnl, account);
+        EXPECT_NEAR(std::accumulate(shares.begin(), shares.end(), 0.0), shortfall,
+                    std::max(RELATIVE * std::abs(shortfall), OF_GROSS * gross));
+    };
+    double gross = 0.0;
+    for (std::uint32_t account = 0; account < portfolio.accountCount; ++account)
+    {
+        SCOPED_TRACE("account " + std::to_string(account));
+        const double accountGross = grossOf(portfolio, inputs.market, account);
+        check(account, report.accounts[account].tail.expectedShortfall975, accountGross);
+        gross += accountGross;
+    }
+    check(std::nullopt, report.book.tail.expectedShortfall975, gross);
+}
+
 TEST_P(SinglePrecisionBackend, MatchesTheReferencePerScenario)
 {
     const Market market{ { 100.0, 0.25, 0.04, 0.01 } };
