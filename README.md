@@ -173,17 +173,19 @@ The fast backend uses 8 floats at a time when built for AVX2, with `-DRISKERON_A
 `risk_server` runs beside every member of a seqeron 0.20.0 cluster. Each replica follows the log; the leader's computes.
 
 - **Inputs** are messages of [sbe-risk.xml](src/main/sbe/sbe-risk.xml): instruments, market data, prices of
-  futures, a scenario set and fills. While a future that has had no `FuturePrice` is held, there are no figures, as with
-  an underlying that has had no market data. A check of one that is not held is rejected with `NO_PRICE`.
+  futures, a scenario set and fills. While a future that has had no `FuturePrice` is held, there are no runs, as with
+  an underlying that has had no market data. A check of such a future is rejected with `NO_PRICE`.
 - **Runs:** when inputs have changed and the interval that the scenario set names has passed, every replica notes a
   *cut*: the inputs so far and the cluster's time. The leader computes the newest cut on a thread of its own and
   publishes the run.
 - **Queries** for an account or the book are answered from the last run completed before the query.
 - **Trade checks** ask what a trade would do to an account's value at risk and expected shortfall. The leader answers
-  with the prices of the newest cut that it has computed, which the reply names, and with every fill sequenced before
-  the check. The instrument need not be held. The reply gives the figures and a *decision* by the account's
-  [limits and status](#accounts-and-limits); stopping the order is up to whoever asked. A check can also
-  [open an order](#open-orders), which later checks then count.
+  with everything sequenced before its reply: fills, definitions, and prices but for moves of less than 0.05 %, which it
+  leaves out until they add up to that. Options are valued at a time that the reply names, about 10 s old at most. The
+  instrument need not be held. If something held cannot be valued, only checks that depend on it lack figures. After a
+  change of leader or of the scenario set, checks wait until the leader has made its figures. The reply gives the
+  figures and a *decision* by the account's [limits and status](#accounts-and-limits); stopping the order is up to
+  whoever asked. A check can also [open an order](#open-orders), which later checks then count.
 - **Failover:** a run counts once all of it is on the log, and then for every replica. A new leader computes the newest
   cut again if its run is missing, and answers the queries and trade checks that lack a reply. The leaders may have different backends.
 - **Without a working GPU** the server uses the CPU, and the run says so.
@@ -207,21 +209,27 @@ In the library, `breachOf()` in `RiskLimits.hpp` is the rule by which a limit is
 
 ### How long a check takes
 
-In the server, without the way through the log, with 10,000 scenarios, 50 accounts, 5,000 positions and limits on the
-account and its parent, in microseconds on an Apple M1 Pro:
+In the server, without the way through the log, with 10,000 scenarios, 50 accounts, about 4,800 positions, options on
+100 stocks and limits on the account and its parent, in microseconds on an Apple M1 Pro:
 
-| Check of an option | p50 | p99 | p99.9 |
-|---|---|---|---|
-| Priced before since the last run | 54 | 77 | 88 |
-| Not priced yet | 105 | 147 | 182 |
-| With a new price and a fill before each check | 107 | 214 | 268 |
-| Opening orders, four at once, with about 100 open | 141 | 228 | 272 |
-| The first one after a run | 114 | 135 | 143 |
-| The first one after a run, with 500 orders open | 384 | 440 | 492 |
+| | No open orders: p50 | p99 | p99.9 | 500 open orders: p50 | p99 | p99.9 |
+|---|---|---|---|---|---|---|
+| A check, after a new price and a fill | 101 | 128 | 148 | 143 | 173 | 192 |
+| A check that opens an order | 121 | 149 | 164 | 126 | 161 | 180 |
+| The first check after a run | 78 | 128 | 130 | 88 | 179 | 179 |
 
-After a run everything is priced anew. The worker adds up the accounts under each limit and prices what has open orders
-before it hands over the results, which delays those by about 1 ms without orders and 19 ms with 500. Trades are priced in single precision, as `FastCpuBackend`
-does, whichever backend the leader has.
+The figures are kept up to date as the log comes in, which takes time before the next message is read:
+
+| | No open orders: p50 | p99 | p99.9 | 500 open orders: p50 | p99 | p99.9 |
+|---|---|---|---|---|---|---|
+| A fill | 15 | 24 | 59 | 15 | 21 | 32 |
+| A price of a stock with 9 options, moved by up to 0.02 % | 1 | 815 | 1,265 | 1 | 969 | 1,265 |
+| The same, moved by 0.2 % | 700 | 1,398 | 1,492 | 809 | 1,672 | 1,693 |
+| Taking over a run | 31 | 1,144 | 1,153 | 31 | 1,605 | 1,638 |
+
+A stock with thousands of options takes correspondingly longer for each move that counts. Every 10 s or so the worker
+makes the figures anew at the present time, which delays that run by about 0.1 s. Trades are priced in single precision,
+as `FastCpuBackend` does, whichever backend the leader has.
 
 ### Open orders
 

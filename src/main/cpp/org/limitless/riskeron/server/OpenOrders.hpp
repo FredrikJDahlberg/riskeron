@@ -21,6 +21,15 @@ struct OpenQuantity
     std::int64_t bought = 0;
     std::int64_t sold = 0;
 
+    /** Whether an order of this size can be added. */
+    [[nodiscard]] bool hasRoomFor(std::int64_t quantity) const;
+
+    /** With the other's; both must have been found to have room for each other. */
+    [[nodiscard]] OpenQuantity operator+(const OpenQuantity& other) const
+    {
+        return { bought + other.bought, sold + other.sold };
+    }
+
     bool operator==(const OpenQuantity&) const = default;
 };
 
@@ -29,9 +38,6 @@ class OpenOrders
 {
   public:
     using Quantities = std::map<std::pair<std::uint32_t, std::uint32_t>, OpenQuantity>; // of account and instrument
-
-    /** Whether the quantities could be added up with this order's. */
-    [[nodiscard]] bool hasRoomFor(const OpenOrder& order) const;
 
     /** @return false, and nothing changes, if the id is open already, the quantity 0, or there is no room */
     bool open(std::uint64_t orderId, const OpenOrder& order);

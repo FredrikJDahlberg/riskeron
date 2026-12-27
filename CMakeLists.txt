@@ -95,8 +95,7 @@ add_library(riskeron_server_core STATIC
         ${MAIN_PATH}/server/RiskState.cpp
         ${MAIN_PATH}/server/RiskWorker.cpp
         ${MAIN_PATH}/server/ScenarioBook.cpp
-        ${MAIN_PATH}/server/SyntheticFeed.cpp
-        ${MAIN_PATH}/server/TradeChecker.cpp)
+        ${MAIN_PATH}/server/SyntheticFeed.cpp)
 target_link_libraries(riskeron_server_core PUBLIC riskeron)
 target_include_directories(riskeron_server_core SYSTEM PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/main/generated/sbe>)
@@ -141,8 +140,7 @@ if(RISKERON_BUILD_TESTS)
             ${TEST_PATH}/server/OpenOrdersTest.cpp
             ${TEST_PATH}/server/RiskServerTest.cpp
             ${TEST_PATH}/server/RiskStateTest.cpp
-            ${TEST_PATH}/server/ScenarioBookTest.cpp
-            ${TEST_PATH}/server/TradeCheckerTest.cpp)
+            ${TEST_PATH}/server/ScenarioBookTest.cpp)
     target_link_libraries(riskeron_tests PRIVATE riskeron_server_core GTest::gtest_main)
     # GoogleTest's own headers warn with recent versions of Clang.
     include(CheckCXXCompilerFlag)

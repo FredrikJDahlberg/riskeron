@@ -102,21 +102,33 @@ class RiskServer
   private:
     bool apply(const LogMessage& message);
     void encode(const RunOutput& output);
-    void forgetGroups();
 
-    // What the worker prepares a checker for, and what brings the checker up to date when it arrives.
-    CheckContext contextOfChecks();
+    // Has the book make a change that the state has made. If it cannot, it is given up, and the next check asks for
+    // another: it must never be left behind.
+    template<typename Change>
+    void updateBook(Change&& change);
+    void updateBookOrders(std::uint32_t accountId, std::uint32_t instrumentId);
+
+    void forgetBookOfOtherScenarios();
+    [[nodiscard]] bool needsBook() const;
+    void askForBook();
     void adopt(RunOutput& output);
     int answerCheck();
 
-    // Nothing while it has to wait for a TradeChecker, which it asks for if none is on its way.
+    // Nothing while it has to wait for a book, which it asks for if none is on its way.
     std::optional<CheckAnswer> answerTo(const TradeCheck& check);
-    std::optional<CheckAnswer> figuresOf(const TradeCheck& check, const OpenOrders& orders);
-    [[nodiscard]] bool isCheckerOutdated() const;
+    std::optional<CheckAnswer> figuresOf(const TradeCheck& check);
 
-    // The open orders, and those that this leader has accepted but whose replies are not on the log yet.
-    const OpenOrders& updatedOrders();
+    // The orders that this leader has accepted but whose replies are not on the log yet. Without them, two checks that
+    // are answered before the first reply is on the log would each find room for itself alone.
+    const OpenOrders& acceptedOrders();
+    // Those and the ones of the state.
+    OpenQuantity openQuantityOf(std::uint32_t accountId, std::uint32_t instrumentId);
+    CheckContext contextOfChecks();
 
+    // A book follows the log in everything but time, so it has to be replaced now and then. To make one takes several
+    // times as long as a run, which would wait for it.
+    static constexpr std::int64_t BOOK_AGE_NS = 10'000'000'000;
     static constexpr std::int64_t NOTHING = std::numeric_limits<std::int64_t>::min();
 
     std::int32_t m_sourceId;
@@ -126,12 +138,6 @@ class RiskServer
     std::uint64_t m_skipped = 0;
     std::int64_t m_clusterTimeNs = 0; // 0 until the first heartbeat, also after a restore
 
-    // What a cut's checker may have missed. Kept by every replica, because the next leader computes a cut that may be
-    // from before its term. Not in the snapshot: after a restore the first checker does without its preparation.
-    std::map<std::uint32_t, std::int64_t> m_lastFills; // by account, those after the newest checker's cut
-    std::int64_t m_lastInstrument = NOTHING;           // the last definition of one
-    std::shared_ptr<const Accounts> m_accountsNow;     // a copy; null once an account is defined
-
     // The leader's.
     bool m_leading = false;
     std::uint64_t m_term = 0;                // counts changes of the lead, to tell what was computed before one
@@ -140,13 +146,16 @@ class RiskServer
     std::vector<std::vector<char>> m_outbox; // the messages of a run
     std::size_t m_sent = 0;                  // how many of them are published
 
-    std::int64_t m_repliedCheck = NOTHING;   // newest trade check answered in this term
-    std::set<std::int64_t> m_accepted;       // checks for orders accepted in this term, until they have their replies
-    OpenOrders m_ordersWithAccepted;         // unless there are none of those
-    std::unique_ptr<TradeChecker> m_checker; // of the newest cut computed in this term
-    bool m_isCheckerNew = false;             // it has answered nothing yet
-    bool m_isCheckerDue = false;             // one was asked for, for checks alone
-    bool m_checkerFailed = false;            // and could not be made
+    std::int64_t m_repliedCheck = NOTHING; // newest trade check answered in this term
+    std::set<std::int64_t> m_accepted;     // checks for orders accepted in this term, until they have their replies
+    OpenOrders m_acceptedOrders;           // of those
+    // Null, or of the present scenarios and up to date with the state but for its time. The worker makes it, and it
+    // follows the log from there.
+    std::unique_ptr<ScenarioBook> m_book;
+    std::shared_ptr<const ScenarioParameters> m_bookScenarios;
+    bool m_isBookDue = false;                      // one was asked for, for checks alone
+    bool m_bookFailed = false;                     // and could not be made
+    std::shared_ptr<const Accounts> m_accountsNow; // a copy for the worker; null once an account is defined
 
     std::vector<std::uint8_t> m_snapshot; // being written or restored
 };

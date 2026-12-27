@@ -35,33 +35,32 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   Test it by going on from a restored state, not only by comparing bytes, which miss what neither side writes.
 - The leader sends only what follows from `RiskState`, and forgets what it sent in `onLeadershipChanged`, because seqeron
   resends nothing for an application (its rule A-10).
-- The state holds a trade check only until its reply is sequenced; the answer is the leader's, from its `TradeChecker`.
-  That one lives for a term: a new leader computes a cut for the checks alone (`Cut::isForChecks`), never published, and
-  only while no cut waits for its run.
+- The state holds a trade check only until its reply is sequenced; the answer is the leader's, from its `ScenarioBook`.
+  That one lives for a term at most: without one the leader has a cut computed for the checks alone
+  (`Cut::isForChecks`), never published, and only while no cut waits for its run.
 - `Accounts` (limits, parents, statuses) is part of `RiskState` but not of `RiskInputs`: it changes no figure, so it makes
   no cut due. A trade check is decided by what it says when the leader replies.
 - `OpenOrders` is part of `RiskState` too, and not of `RiskInputs`. An order is opened by the sequenced reply that accepts
-  its check, not by the leader's decision. Until then the leader counts it itself (`RiskServer::updatedOrders`).
-- An open order is only ever counted as a loss (`TradeChecker::worstOf`). Adding up orders as if all were filled would let
-  one hide another; `EveryCombinationOfFillsKeepsTheLimits` checks it.
-- `RiskState::canBeValued()` is a kept answer, so that a check does not look through every position. It is not in the
-  snapshot. Whatever changes `RiskInputs` in a way that can affect it has to update it;
+  its check, not by the leader's decision. Until then the leader counts it itself (`RiskServer::acceptedOrders`).
+- An open order is only ever counted as a loss (`ScenarioBook`'s sums of open orders). Adding up orders as if all were
+  filled would let one hide another; `EveryCombinationOfFillsKeepsTheLimits` checks it.
+- `RiskState::canBeValued()` is a kept answer, so that a price does not have every position looked through. It is not in
+  the snapshot. Whatever changes `RiskInputs` in a way that can affect it has to update it;
   `KnowsWhetherItsInputsCanBeValued` compares it with a fresh one.
-- `TradeChecker` prices each instrument once (`unitOf`) and scales that for every quantity. Do not price a quantity
-  directly anywhere: the last digits would differ, and a limit that is reached exactly would hold or not by chance.
-- `TradeChecker` keeps the summed profits of the accounts under a limit. It has to be told of every fill (`onFill`), and
-  of every definition of an account or an instrument (`forgetGroups`).
-- The worker prepares a `TradeChecker` (`prepare`) from the cut and a copy of the accounts and orders. `RiskServer::adopt`
-  makes up for what was sequenced since: fills, definitions of instruments and of accounts. Whatever else a group comes to
-  depend on has to be made up for there too, also after a failover and a restore;
-  `WhatChangesWhileTheWorkerComputesCounts` checks it.
-- `ScenarioBook` is the first step of [docs/live-results.md](docs/live-results.md); the server does not use it yet. Its
-  sums are whole numbers and have to stay exact: `EqualsABookMadeAnewAfterAnyChanges` compares them to the last digit.
-  What an account holds itself and what it holds with those below it are two sums (`Holder::Kind`).
+- `ScenarioBook` holds what trade checks are answered from (see [docs/live-results.md](docs/live-results.md)). Its sums
+  are whole numbers and have to stay exact: `EqualsABookMadeAnewAfterAnyChanges` compares them to the last digit. It
+  prices each instrument once and scales that for every quantity; do not price a quantity directly anywhere.
+- The leader's book has to be told of everything on the log that it depends on (`RiskServer::updateBook`), at once and
+  after the state has it. `ChecksKeepUpWithEverythingOnTheLog` compares its answers with those of a book made of the
+  state; add new messages there. If a change throws, the book is given up, never left behind.
+- The worker makes a book from a cut and a copy of the accounts and orders, which takes several times as long as a run.
+  So only a run that finds none, or one of 10 s or more, brings a new one (`needsBook`). `RiskServer::adopt` has it
+  follow whatever was sequenced since; `WhatChangesWhileTheWorkerComputesCounts` checks it. What an account holds itself
+  and what it holds with those below it are two sums (`Holder::Kind`).
 - A future's price is in `RiskInputs::futurePrices` and not in `ListedInstrument`, or every price would count as a
   definition. A future that becomes one of another underlying loses it, in `RiskState` and in `ScenarioBook` alike.
-- Whatever changes `RiskInputs` goes through `RiskState::change()`, which copies them once a cut has them: the worker and
-  the `TradeChecker` still read a cut's inputs after its run is complete.
+- Whatever changes `RiskInputs` goes through `RiskState::change()`, which copies them once a cut has them: the worker
+  may still read a cut's inputs when its run is complete.
 - The log has messages of earlier versions. When a message gets a new field, give `Decoder::requiredBlockLength` its
   length from before, or old ones are skipped.
 - After changing `sbe-risk.xml` run `tools/generate_codecs.sh` and commit the codecs. Do not name a field `offset`, which

@@ -4,18 +4,18 @@
 
 namespace org::limitless::riskeron::server {
 
-bool OpenOrders::hasRoomFor(const OpenOrder& order) const
+bool OpenQuantity::hasRoomFor(const std::int64_t quantity) const
 {
     using Limits = std::numeric_limits<std::int64_t>;
-    const auto open = quantityOf(order.accountId, order.instrumentId);
     // The smallest int64 has no positive counterpart, so it never fits.
-    return order.quantity >= 0 ? open.bought <= Limits::max() - order.quantity
-                               : order.quantity != Limits::min() && open.sold <= Limits::max() + order.quantity;
+    return quantity >= 0 ? bought <= Limits::max() - quantity
+                         : quantity != Limits::min() && sold <= Limits::max() + quantity;
 }
 
 bool OpenOrders::open(const std::uint64_t orderId, const OpenOrder& order)
 {
-    if (order.quantity == 0 || contains(orderId) || !hasRoomFor(order))
+    if (order.quantity == 0 || contains(orderId) ||
+        !quantityOf(order.accountId, order.instrumentId).hasRoomFor(order.quantity))
     {
         return false;
     }

@@ -52,6 +52,7 @@ RunOutput CutCalculator::compute(const Cut& cut, const CheckContext& context, co
     output.cut = cut.seqNo;
     output.valuationTimeNs = cut.valuationTimeNs;
     output.isForChecks = cut.isForChecks;
+    output.scenarios = cut.inputs->scenarios;
     output.scenarioSetId = cut.inputs->scenarios->definition.id;
     try
     {
@@ -62,22 +63,26 @@ RunOutput CutCalculator::compute(const Cut& cut, const CheckContext& context, co
             m_pricer = std::make_shared<const ScenarioPricer>(*m_scenarios);
             m_parameters = cut.inputs->scenarios;
         }
-        auto model = modelOf(*cut.inputs, cut.valuationTimeNs);
-        auto accounts = pnl(model);
+        // For checks alone the inputs need not be complete: the book lacks only what they lack.
         if (!cut.isForChecks)
         {
+            const auto model = modelOf(*cut.inputs, cut.valuationTimeNs);
+            const auto accounts = pnl(model);
             output.report = summarize(accounts, model.portfolio, model.market);
             output.report.backend = m_backend->name();
             output.accountIds = model.accountIds;
         }
-        output.checks = std::make_unique<TradeChecker>(cut, std::move(model), m_pricer, std::move(accounts));
-        output.checks->prepare(context);
-        output.accounts = context.accounts;
+        if (context.accounts != nullptr)
+        {
+            output.book = std::make_unique<ScenarioBook>(m_pricer, cut.inputs->scenarios->underlyingIds,
+                                                         cut.valuationTimeNs, PRICE_LIMIT);
+            output.book->follow(*cut.inputs, *context.accounts, context.open);
+        }
     }
     catch (const std::exception& error)
     {
         // Whatever it is, the next leader would run into it too, and lose its process if it were let out.
-        output.checks.reset();
+        output.book.reset();
         output.failure = error.what();
         output.report.backend = m_backend->name();
     }

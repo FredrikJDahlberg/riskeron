@@ -231,15 +231,163 @@ std::optional<TailRisk> ScenarioBook::tailOf(const Holder& holder)
     {
         return TailRisk{};
     }
-    auto& totals = found->second;
-    if (!totals.tail)
+    auto& tail = found->second.tail;
+    if (!tail)
     {
-        if (const auto pnl = heldPnl(holder))
+        tail = tailWith(holder, false, 0, 0.0);
+    }
+    return tail;
+}
+
+std::optional<TailRisk> ScenarioBook::tailWith(const Holder& holder, const bool withOrders, const std::int64_t quantity,
+                                               const double largest)
+{
+    const auto found = m_totals.find(holder);
+    const Totals* const totals = found != m_totals.end() ? &found->second : nullptr;
+    double reach = std::abs(static_cast<double>(quantity)) * largest;
+    const std::uint64_t* held = nullptr;
+    const std::uint64_t* worst = nullptr;
+    if (totals != nullptr)
+    {
+        if (!totals->held.isUsable() || (withOrders && !totals->worst.isUsable()))
         {
-            totals.tail = tailRisk(*pnl);
+            return std::nullopt;
+        }
+        reach += totals->held.reach + (withOrders ? totals->worst.reach : 0.0);
+        held = totals->held.pnl.empty() ? nullptr : totals->held.pnl.data();
+        worst = !withOrders || totals->worst.pnl.empty() ? nullptr : totals->worst.pnl.data();
+    }
+    if (reach > LARGEST_SUM)
+    {
+        return std::nullopt;
+    }
+    const auto times = static_cast<std::uint64_t>(quantity);
+    m_outcomes.resize(m_pricer->scenarioCount());
+    for (std::size_t scenario = 0; scenario < m_outcomes.size(); ++scenario)
+    {
+        std::uint64_t sum = held != nullptr ? held[scenario] : 0;
+        sum += worst != nullptr ? worst[scenario] : 0;
+        sum += times != 0 ? times * m_units.all[scenario] : 0;
+        m_outcomes[scenario] = static_cast<double>(static_cast<std::int64_t>(sum)) * UNIT;
+    }
+    return tailRisk(m_outcomes);
+}
+
+Holder ScenarioBook::holderOf(const RiskSubject& subject) const
+{
+    if (subject.isBook)
+    {
+        return { Holder::Kind::Book, 0 };
+    }
+    // Without anyone below it a limited account is its own group.
+    return { m_groups.contains(subject.accountId) ? Holder::Kind::Group : Holder::Kind::Account, subject.accountId };
+}
+
+std::optional<CheckedTrade> ScenarioBook::check(const std::uint32_t accountId, const std::uint32_t instrumentId,
+                                                const std::int64_t quantity)
+{
+    const auto found = m_instruments.find(instrumentId);
+    if (found == m_instruments.end() || !found->second.listed)
+    {
+        return std::nullopt;
+    }
+    // One that nobody has is priced for this check alone.
+    Priced alone;
+    const bool isHeld = !found->second.amounts.empty();
+    if (!isHeld)
+    {
+        alone.listed = found->second.listed;
+        alone.futurePrice = found->second.futurePrice;
+        price(alone);
+    }
+    const Priced& traded = isHeld ? found->second : alone;
+    if (traded.unit.values.empty())
+    {
+        return std::nullopt;
+    }
+    clearUnits(false);
+    addUnits(traded, 1);
+
+    const Holder own{ Holder::Kind::Account, accountId };
+    const auto before = tailOf(own);
+    const auto after = tailWith(own, false, quantity, traded.largest);
+    if (!before || !after)
+    {
+        return std::nullopt;
+    }
+    const Portfolio trade{ 1,
+                           { instrumentOf(*traded.listed, 0, m_valuationTimeNs, traded.futurePrice) },
+                           { { 0, 0, quantity } } };
+    const Market market{ m_market.at(traded.listed->underlyingId) };
+    CheckedTrade checked{ { *before, *after, exposures(trade, market).front() }, {} };
+    if (!m_accounts.isDefined(accountId))
+    {
+        return checked; // it is under no limit, because it may not trade
+    }
+    for (const auto& [subject, limits] : m_accounts.limitsOver(accountId))
+    {
+        const Holder holder = holderOf(subject);
+        const auto held = tailOf(holder);
+        const auto totals = m_totals.find(holder);
+        std::optional<TailRisk> withOrders = held;
+        if (totals != m_totals.end())
+        {
+            auto& kept = totals->second.tailWithOrders;
+            if (!kept)
+            {
+                kept = totals->second.worst.pnl.empty() ? held : tailWith(holder, true, 0, 0.0);
+            }
+            withOrders = kept;
+        }
+        const auto withTrade = tailWith(holder, true, quantity, traded.largest);
+        if (!held || !withOrders || !withTrade)
+        {
+            return std::nullopt;
+        }
+        checked.levels.push_back({ subject, limits, *held, *withOrders, *withTrade });
+    }
+    return checked;
+}
+
+void ScenarioBook::follow(const RiskInputs& inputs, const Accounts& accounts, const OpenOrders::Quantities& open)
+{
+    setAccounts(accounts);
+    for (const auto& [id, listed] : inputs.instruments)
+    {
+        setInstrument(id, listed);
+        if (listed.type == InstrumentType::Future)
+        {
+            const auto price = inputs.futurePrices.find(id);
+            setFuturePrice(id, price != inputs.futurePrices.end() ? price->second : 0.0);
         }
     }
-    return totals.tail;
+    for (const auto& [id, market] : inputs.market)
+    {
+        setMarket(id, market);
+    }
+    for (const auto& [key, quantity] : inputs.positions)
+    {
+        setPosition(key.first, key.second, quantity);
+    }
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> closed;
+    for (const auto& [accountId, instrumentIds] : m_instrumentsOf)
+    {
+        for (const std::uint32_t instrumentId : instrumentIds)
+        {
+            if (!open.contains({ accountId, instrumentId }))
+            {
+                closed.emplace_back(accountId, instrumentId);
+            }
+        }
+    }
+    for (const auto& [accountId, instrumentId] : closed)
+    {
+        setOpenOrders(accountId, instrumentId, {}); // which it may be already
+    }
+    for (const auto& [key, quantity] : open)
+    {
+        setOpenOrders(key.first, key.second, quantity);
+    }
 }
 
 std::vector<Holder> ScenarioBook::holders() const
@@ -391,6 +539,10 @@ bool ScenarioBook::rescale(Priced& instrument) const
     {
         return false;
     }
+    if (instrument.listed->type == InstrumentType::Future && instrument.futurePrice == 0.0)
+    {
+        return false; // it has lost its price
+    }
     const auto& market = m_market.at(instrument.listed->underlyingId);
     const double scale =
         ScenarioPricer::scaleOf(instrumentOf(*instrument.listed, 0, m_valuationTimeNs, instrument.futurePrice), market);
@@ -479,6 +631,7 @@ void ScenarioBook::addPnl(Totals& totals, const Amounts& amounts) const
         addTimes(totals.held.pnl, m_units.all, static_cast<std::uint64_t>(amounts.held));
         totals.tail.reset();
     }
+    totals.tailWithOrders.reset();
     // What is bought loses with the losses, and what is sold with the gains, which are all less the losses.
     if (amounts.bought != 0 || amounts.sold != 0)
     {

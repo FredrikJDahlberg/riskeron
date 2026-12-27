@@ -9,6 +9,7 @@
 #include <set>
 #include <vector>
 
+#include "org/limitless/riskeron/PreTradeRisk.hpp"
 #include "org/limitless/riskeron/RiskEngine.hpp"
 #include "org/limitless/riskeron/ScenarioPricer.hpp"
 #include "org/limitless/riskeron/server/Accounts.hpp"
@@ -31,6 +32,12 @@ struct Holder
     std::uint32_t accountId = 0; // 0 for the book
 
     auto operator<=>(const Holder&) const = default;
+};
+
+struct CheckedTrade
+{
+    TradeImpact impact;              // on what the account holds, without open orders
+    std::vector<LevelImpact> levels; // wherever there is a limit, from the account up to the book
 };
 
 /**
@@ -90,6 +97,31 @@ class ScenarioBook
 
     void setAccounts(const Accounts& accounts);
 
+    /**
+     * Sets everything to what it is now, whatever was missed. What has not changed costs a lookup.
+     *
+     * @param open of all open orders
+     */
+    void follow(const RiskInputs& inputs, const Accounts& accounts, const OpenOrders::Quantities& open);
+
+    /**
+     * What a trade would do. The same question gets the same figures until something changes, or a limit that is
+     * reached exactly would hold or not by chance.
+     *
+     * An open order counts in the scenarios in which it would lose by being filled, and not in the others, because it
+     * may never be filled. No combination of fills does worse, in no scenario and so in no figure.
+     *
+     * @param quantity the change of the position
+     * @return nothing if there is no figure for the trade, the account, or anything with a limit above it
+     */
+    [[nodiscard]] std::optional<CheckedTrade> check(std::uint32_t accountId, std::uint32_t instrumentId,
+                                                    std::int64_t quantity);
+
+    [[nodiscard]] std::int64_t valuationTimeNs() const
+    {
+        return m_valuationTimeNs;
+    }
+
     // Figures. A holder that has nothing has no risk. Groups are kept for accounts that have a limit and others below
     // them; of the rest this says that they have nothing. There is no figure if an instrument that the holder has
     // cannot be priced, or if its amounts are too large to be added up, until that has passed.
@@ -140,6 +172,7 @@ class ScenarioBook
         Sum worst;
         std::size_t instruments = 0;
         std::optional<TailRisk> tail; // of held; nothing until it is asked for
+        std::optional<TailRisk> tailWithOrders;
     };
 
     struct Priced
@@ -176,6 +209,10 @@ class ScenarioBook
     // Needs the instrument's units in m_units.
     void change(Priced& instrument, const Holder& holder, const Amounts& by);
     void changeAccount(std::uint32_t accountId, std::uint32_t instrumentId, const Amounts& by);
+    // Of what the holder has, with the worst of its orders or not, and with a trade of what is in m_units.
+    [[nodiscard]] std::optional<TailRisk> tailWith(const Holder& holder, bool withOrders, std::int64_t quantity,
+                                                   double largest);
+    [[nodiscard]] Holder holderOf(const RiskSubject& subject) const;
     static void weigh(Totals& totals, const Priced& instrument, const Amounts& amounts, bool isAdded);
     void addPnl(Totals& totals, const Amounts& amounts) const;
     [[nodiscard]] Amounts amountsOf(std::uint32_t accountId, std::uint32_t instrumentId) const;
@@ -194,6 +231,7 @@ class ScenarioBook
     Accounts m_accounts;
     std::set<std::uint32_t> m_groups; // accounts with a limit and others below them
     Units m_units;                    // room to work in
+    std::vector<double> m_outcomes;   // and more
 };
 
 } // namespace org::limitless::riskeron::server

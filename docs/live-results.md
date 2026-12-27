@@ -1,13 +1,13 @@
 # Live results
 
 A plan for keeping the risk up to date by what changes, instead of computing everything once per interval. The steps
-marked below are built, and the server does not use them yet.
+marked below are built.
 
 ## Why
 
-A run revalues every position, also when one price has moved. Trade checks use the prices of the last run, and have to be
-prepared for anew with each. When the results are kept and only changed, the work follows what happens, and a check can
-use prices of a moment ago.
+A run revalues every position, also when one price has moved. Trade checks used the prices of the last run, and had to
+be prepared for anew with each. When the results are kept and only changed, the work follows what happens, and a check
+can use prices of a moment ago.
 
 ## How
 
@@ -36,7 +36,8 @@ use prices of a moment ago.
    expects the same to the last digit. **Built.**
 2. The limit for small moves, with stocks scaled and not priced. `refresh()` takes in what was left out. **Built.**
    Futures as a type of instrument, with a price of their own; the server has them already. **Built.**
-3. Trade checks use it, in place of `TradeChecker` and its preparation.
+3. Trade checks use it. The worker makes one, and the leader has it follow the log. Every 10 s a new one takes its
+   place, because options age. Prices are still taken in on the log's thread. **Built.**
 4. Pricing on worker threads, with many options of one underlying shared out.
 5. Runs and queries read it. Then followers keep one.
 

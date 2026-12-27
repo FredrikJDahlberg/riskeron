@@ -1,6 +1,8 @@
 #include "org/limitless/riskeron/server/ScenarioBook.hpp"
 
+#include <functional>
 #include <gtest/gtest.h>
+#include <vector>
 
 #include <algorithm>
 #include <cmath>
@@ -9,6 +11,7 @@
 #include <memory>
 #include <utility>
 
+#include "org/limitless/riskeron/PreTradeRisk.hpp"
 #include "org/limitless/riskeron/ReferenceBackend.hpp"
 
 namespace org::limitless::riskeron::server {
@@ -479,6 +482,240 @@ TEST_F(ScenarioBookTest, ComesBackFromAmountsThatAreTooLarge)
     }
     book.setMarket(5, inputs.market.at(5));
     ASSERT_NO_FATAL_FAILURE(expectEqual(book, expected));
+}
+
+// What a check has to say, computed in the plainest way: every position and order revalued in double precision.
+class PlainCheck
+{
+  public:
+    PlainCheck(const RiskInputs& inputs, const Accounts& accounts, const OpenOrders::Quantities& open,
+               const ScenarioSet& scenarios) :
+      m_inputs(inputs),
+      m_accounts(accounts),
+      m_open(open),
+      m_scenarios(scenarios)
+    {}
+
+    [[nodiscard]] CheckedTrade operator()(const std::uint32_t accountId, const std::uint32_t instrumentId,
+                                          const std::int64_t quantity) const
+    {
+        const auto isOwn = [&](const std::uint32_t id) { return id == accountId; };
+        const auto trade = pnlOf(instrumentId, static_cast<double>(quantity));
+        CheckedTrade checked;
+        checked.impact.before = tailRisk(held(isOwn));
+        checked.impact.after = tailRisk(sum(held(isOwn), trade));
+        if (!m_accounts.isDefined(accountId))
+        {
+            return checked;
+        }
+        for (const auto& [subject, limits] : m_accounts.limitsOver(accountId))
+        {
+            const auto isUnder = [&, limited = subject](const std::uint32_t id) {
+                return limited.isBook || m_accounts.isWithin(id, limited.accountId);
+            };
+            const auto positions = held(isUnder);
+            const auto withOrders = sum(positions, worst(isUnder));
+            checked.levels.push_back(
+                { subject, limits, tailRisk(positions), tailRisk(withOrders), tailRisk(sum(withOrders, trade)) });
+        }
+        return checked;
+    }
+
+  private:
+    using Pnl = std::vector<double>;
+
+    static Pnl sum(Pnl a, const Pnl& b)
+    {
+        std::ranges::transform(a, b, a.begin(), std::plus<>());
+        return a;
+    }
+
+    [[nodiscard]] Pnl pnlOf(const std::uint32_t instrumentId, const double quantity) const
+    {
+        Pnl pnl(m_scenarios.count(), 0.0);
+        const auto& ids = m_inputs.scenarios->underlyingIds;
+        const auto underlyingId = m_inputs.instruments.at(instrumentId).underlyingId;
+        const auto index = static_cast<std::uint32_t>(std::ranges::find(ids, underlyingId) - ids.begin());
+        Market market(ids.size());
+        market[index] = m_inputs.market.at(underlyingId);
+        addPnl(pnl, instrumentOf(m_inputs, instrumentId, index, 0), quantity, market, m_scenarios);
+        return pnl;
+    }
+
+    template<typename Counts>
+    [[nodiscard]] Pnl held(const Counts& counts) const
+    {
+        Pnl pnl(m_scenarios.count(), 0.0);
+        for (const auto& [key, quantity] : m_inputs.positions)
+        {
+            if (counts(key.first))
+            {
+                pnl = sum(pnl, pnlOf(key.second, static_cast<double>(quantity)));
+            }
+        }
+        return pnl;
+    }
+
+    template<typename Counts>
+    [[nodiscard]] Pnl worst(const Counts& counts) const
+    {
+        Pnl pnl(m_scenarios.count(), 0.0);
+        for (const auto& [key, open] : m_open)
+        {
+            if (counts(key.first))
+            {
+                for (const double quantity : { static_cast<double>(open.bought), -static_cast<double>(open.sold) })
+                {
+                    auto losses = pnlOf(key.second, quantity);
+                    std::ranges::transform(losses, losses.begin(), [](const double x) { return std::min(x, 0.0); });
+                    pnl = sum(pnl, losses);
+                }
+            }
+        }
+        return pnl;
+    }
+
+    const RiskInputs& m_inputs;
+    const Accounts& m_accounts;
+    const OpenOrders::Quantities& m_open;
+    const ScenarioSet& m_scenarios;
+};
+
+class ScenarioBookCheckTest : public ScenarioBookTest
+{
+  protected:
+    // Accounts 2 and 3 under 1, and 4 under 3, with limits on 1, 2 and the book. 5 may not trade.
+    ScenarioBookCheckTest()
+    {
+        const auto some = someInputs();
+        m_inputs.instruments = some.instruments;
+        m_inputs.instruments[6] = { InstrumentType::Call, 5, 100.0, 10.0, 20 * DAY };
+        m_inputs.futurePrices = some.futurePrices;
+        m_inputs.market = some.market;
+        ScenarioParameters parameters;
+        parameters.underlyingIds = m_underlyingIds;
+        m_inputs.scenarios = std::make_shared<const ScenarioParameters>(parameters);
+        EXPECT_TRUE(m_accounts.define(1, { {}, SOME_LIMIT }));
+        EXPECT_TRUE(m_accounts.define(2, { 1, SOME_LIMIT }));
+        EXPECT_TRUE(m_accounts.define(3, { 1, {} }));
+        EXPECT_TRUE(m_accounts.define(4, { 3, {} }));
+        EXPECT_TRUE(m_accounts.limitBook(SOME_LIMIT));
+    }
+
+    std::uint32_t next(const std::uint32_t below)
+    {
+        m_random = m_random * 6'364'136'223'846'793'005 + 1'442'695'040'888'963'407;
+        return static_cast<std::uint32_t>((m_random >> 33) % below);
+    }
+
+    void changeSomething()
+    {
+        const Key key{ 1 + next(5), 1 + next(6) };
+        switch (next(4))
+        {
+            case 0:
+                m_inputs.positions[key] = static_cast<std::int64_t>(next(41)) - 20;
+                break;
+            case 1:
+                m_inputs.market[5 + next(2)].spot = 45.0 + next(80);
+                break;
+            case 2:
+                m_inputs.futurePrices[5] = 45.0 + next(80);
+                break;
+            default:
+                if (const OpenQuantity open{ next(3) * 7, next(3) * 5 }; open != OpenQuantity{})
+                {
+                    m_open[key] = open;
+                }
+                else
+                {
+                    m_open.erase(key);
+                }
+                break;
+        }
+    }
+
+    static double largestDifference(const CheckedTrade& a, const CheckedTrade& b)
+    {
+        EXPECT_EQ(a.levels.size(), b.levels.size());
+        double largest = 0.0;
+        double difference = 0.0;
+        const auto compare = [&](const TailRisk& x, const TailRisk& y) {
+            for (const auto figure : { &TailRisk::valueAtRisk99, &TailRisk::expectedShortfall975 })
+            {
+                largest = std::max({ largest, std::abs(x.*figure), std::abs(y.*figure) });
+                difference = std::max(difference, std::abs(x.*figure - y.*figure));
+            }
+        };
+        compare(a.impact.before, b.impact.before);
+        compare(a.impact.after, b.impact.after);
+        for (std::size_t i = 0; i < std::min(a.levels.size(), b.levels.size()); ++i)
+        {
+            EXPECT_EQ(a.levels[i].subject, b.levels[i].subject);
+            compare(a.levels[i].held, b.levels[i].held);
+            compare(a.levels[i].before, b.levels[i].before);
+            compare(a.levels[i].after, b.levels[i].after);
+        }
+        return difference / std::max(largest, 1.0); // less than a unit of the currency is nothing
+    }
+
+    RiskInputs m_inputs;
+    Accounts m_accounts;
+    OpenOrders::Quantities m_open;
+    std::uint64_t m_random = 17;
+};
+
+TEST_F(ScenarioBookCheckTest, AgreesWithTheReferenceWhateverChanged)
+{
+    auto book = emptyBook();
+    std::size_t levels = 0;
+    for (int step = 0; step < 400; ++step)
+    {
+        SCOPED_TRACE(step);
+        changeSomething();
+        book.follow(m_inputs, m_accounts, m_open);
+        const std::uint32_t account = 1 + next(5);
+        const std::uint32_t instrument = 1 + next(6);
+        const std::int64_t quantity = static_cast<std::int64_t>(next(41)) - 20;
+        const auto actual = book.check(account, instrument, quantity);
+        ASSERT_TRUE(actual);
+        // The design's tolerance between single and double precision.
+        const PlainCheck plain(m_inputs, m_accounts, m_open, *m_scenarios);
+        ASSERT_LE(largestDifference(*actual, plain(account, instrument, quantity)), 1e-4);
+        levels += actual->levels.size();
+        // Asked again, and of a book made anew.
+        const auto again = book.check(account, instrument, quantity);
+        auto fresh = emptyBook();
+        fresh.follow(m_inputs, m_accounts, m_open);
+        const auto anew = fresh.check(account, instrument, quantity);
+        ASSERT_TRUE(again && anew);
+        ASSERT_EQ(largestDifference(*actual, *again), 0.0);
+        ASSERT_EQ(largestDifference(*actual, *anew), 0.0);
+    }
+    EXPECT_GT(levels, 600u);
+}
+
+TEST_F(ScenarioBookCheckTest, SaysNothingOnlyOfThoseWithoutFigures)
+{
+    m_inputs.instruments[7] = { InstrumentType::Future, 5, 0.0, 10.0, 30 * DAY }; // without a price
+    m_inputs.positions[{ 2, 7 }] = 1;
+    ASSERT_TRUE(m_accounts.define(6, { {}, SOME_LIMIT }));
+    ASSERT_TRUE(m_accounts.limitBook({}));
+    auto book = emptyBook();
+    book.follow(m_inputs, m_accounts, m_open);
+    EXPECT_FALSE(book.check(2, 1, 1)) << "holds it";
+    EXPECT_FALSE(book.check(4, 1, 1)) << "is under a limit with who holds it";
+    EXPECT_TRUE(book.check(6, 1, 1));
+    EXPECT_FALSE(book.check(6, 7, 1));
+    EXPECT_FALSE(book.check(6, 99, 1)) << "not defined";
+    EXPECT_FALSE(book.check(6, 1, std::numeric_limits<std::int64_t>::max())) << "too much to add up";
+    m_inputs.futurePrices[7] = 100.0;
+    book.follow(m_inputs, m_accounts, m_open);
+    EXPECT_TRUE(book.check(4, 7, 1));
+    // One that is lost, as by a definition that was undone, is no price either.
+    m_inputs.futurePrices.erase(7);
+    book.follow(m_inputs, m_accounts, m_open);
+    EXPECT_FALSE(book.check(4, 1, 1));
 }
 
 } // namespace
