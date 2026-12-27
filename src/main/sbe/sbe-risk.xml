@@ -197,12 +197,12 @@
                description="Null for a question alone"/>
     </sbe:message>
 
-    <!-- Sent under the check's sourceId and connectionId. cut is the clusterSeqNo of the last input that the figures
-         include: every one before the check, and maybe some after it, but for moves of a price of less than 0.05 %,
-         which are left out until they add up to that. It need not be the cut of a run. Options are valued at
-         valuationTimeNs. Value and Greeks are the trade's own. The figures leave out open orders. They, the cut and its
-         time are 0 unless status is OK. Everything but ACCEPTED is a rejection. It is by the definitions and statuses
-         at the time of the reply. -->
+    <!-- Sent under the check's sourceId and connectionId. The figures include every fill and definition before the
+         check, and maybe some after it, and every price up to the clusterSeqNo cut, and maybe some after that. Moves of
+         a price of less than 0.05 % are left out until they add up to that. cut need not be that of a run. Options are
+         valued at valuationTimeNs. Value and Greeks are the trade's own. The figures leave out open orders. They, the
+         cut and its time are 0 unless status is OK. Everything but ACCEPTED is a rejection. It is by the definitions
+         and statuses at the time of the reply. -->
     <sbe:message name="TradeCheckReply" id="12" sinceVersion="2">
         <field name="checkSeqNo" id="1" type="int64" description="The check's clusterSeqNo"/>
         <field name="correlationId" id="2" type="uint64"/>

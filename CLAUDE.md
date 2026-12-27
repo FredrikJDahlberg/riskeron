@@ -53,6 +53,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - The leader's book has to be told of everything on the log that it depends on (`RiskServer::updateBook`), at once and
   after the state has it. `ChecksKeepUpWithEverythingOnTheLog` compares its answers with those of a book made of the
   state; add new messages there. If a change throws, the book is given up, never left behind.
+- New prices of underlyings are worked out on an `Executor` (`ScenarioBook::Repricing`). Its threads read only units,
+  which are never changed, and amounts, which the book copies before a change (`changeable`). Whatever replaces a unit
+  otherwise has to call `withdraw` first. `takeIn` corrects for what changed meanwhile;
+  `EqualsABookMadeAnewAfterAnyChanges` tries it in any order. Run these tests with `-fsanitize=thread` after a change.
 - The worker makes a book from a cut and a copy of the accounts and orders, which takes several times as long as a run.
   So only a run that finds none, or one of 10 s or more, brings a new one (`needsBook`). `RiskServer::adopt` has it
   follow whatever was sequenced since; `WhatChangesWhileTheWorkerComputesCounts` checks it. What an account holds itself

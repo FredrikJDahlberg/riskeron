@@ -1,8 +1,11 @@
 #include "org/limitless/riskeron/server/ScenarioBook.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <limits>
+#include <mutex>
+#include <stdexcept>
 #include <utility>
 
 namespace org::limitless::riskeron::server {
@@ -30,6 +33,106 @@ void addTimes(std::vector<std::uint64_t>& sum, const std::vector<std::uint64_t>&
 
 } // namespace
 
+struct ScenarioBook::Mailbox
+{
+    std::mutex mutex;
+    std::vector<std::shared_ptr<Repricing>> done;
+};
+
+// Made and taken in by the book's thread. In between it belongs to the executor's threads, which only read what the
+// book shares with it: units, which nobody changes, and amounts, which the book copies before a change.
+struct ScenarioBook::Repricing : std::enable_shared_from_this<Repricing>
+{
+    struct Entry
+    {
+        Priced* instrument; // for the book's thread alone: the book may be gone
+        Instrument listed;
+        Unit before;
+        std::shared_ptr<const AmountsOf> amounts;
+        Unit after;
+    };
+
+    // The work of one that takes part.
+    struct Part
+    {
+        Units units;
+        std::map<Holder, Sums> sums;
+    };
+
+    static constexpr std::size_t STEP = 8; // instruments, under a millisecond
+
+    std::uint32_t underlyingId = 0;
+    UnderlyingMarket market;
+    std::shared_ptr<const ScenarioPricer> pricer;
+    std::shared_ptr<Mailbox> mailbox;
+    std::vector<Entry> entries;
+
+    std::atomic<std::size_t> next = 0;
+    std::atomic<std::size_t> parts = 0; // that are not finished
+    std::atomic<bool> isGivenUp = false;
+    std::atomic<bool> hasFailed = false;
+    std::mutex mutex;
+    std::map<Holder, Sums> sums; // by how much they change
+
+    // Does a step. Returns whether there is more to do.
+    bool work(Part& part) noexcept
+    {
+        try
+        {
+            for (std::size_t i = 0; i < STEP; ++i)
+            {
+                const std::size_t index = next.fetch_add(1);
+                if (index >= entries.size() || isGivenUp)
+                {
+                    finish(part);
+                    return false;
+                }
+                auto& entry = entries[index];
+                auto after = rescaled(entry.before, entry.listed, market);
+                entry.after = after ? std::move(*after) : unitOf(*pricer, entry.listed, market);
+                shift(part.sums, part.units, pricer->scenarioCount(), entry.before, entry.after, *entry.amounts);
+            }
+            return true;
+        }
+        catch (...)
+        {
+            hasFailed = true;
+            isGivenUp = true;
+        }
+        leave();
+        return false;
+    }
+
+    void finish(Part& part)
+    {
+        {
+            const std::lock_guard lock(mutex);
+            if (sums.empty())
+            {
+                sums = std::move(part.sums);
+            }
+            else
+            {
+                for (const auto& [holder, by] : part.sums)
+                {
+                    addSum(sums[holder].held, by.held);
+                    addSum(sums[holder].worst, by.worst);
+                }
+            }
+        }
+        leave();
+    }
+
+    void leave() noexcept
+    {
+        if (parts.fetch_sub(1) == 1)
+        {
+            const std::lock_guard lock(mailbox->mutex);
+            mailbox->done.push_back(shared_from_this()); // there is room reserved
+        }
+    }
+};
+
 bool ScenarioBook::Sum::isUsable() const
 {
     return unusable == 0 && reach <= LARGEST_SUM;
@@ -46,6 +149,24 @@ ScenarioBook::ScenarioBook(std::shared_ptr<const ScenarioPricer> pricer,
     {
         m_underlyings.emplace(id, static_cast<std::uint32_t>(m_underlyings.size()));
     }
+}
+
+ScenarioBook::~ScenarioBook()
+{
+    for (const auto& [id, due] : m_due)
+    {
+        if (due.repricing != nullptr)
+        {
+            due.repricing->isGivenUp = true;
+        }
+    }
+}
+
+void ScenarioBook::priceOn(Executor& executor)
+{
+    m_executor = &executor;
+    m_mailbox = std::make_shared<Mailbox>();
+    m_mailbox->done.reserve(LARGEST_REPRICING_COUNT);
 }
 
 void ScenarioBook::setInstrument(const std::uint32_t instrumentId, const ListedInstrument& listed)
@@ -65,22 +186,209 @@ void ScenarioBook::setInstrument(const std::uint32_t instrumentId, const ListedI
     }
     m_listedOn[listed.underlyingId].insert(instrumentId);
     instrument.listed = listed;
-    instrument.isScalable = false; // its underlying may be another
+    instrument.unit.isScalable = false; // its underlying may be another
     reprice(instrument);
 }
 
-void ScenarioBook::setMarket(const std::uint32_t underlyingId, const UnderlyingMarket& market)
+void ScenarioBook::setMarket(const std::uint32_t underlyingId, const UnderlyingMarket& market, const std::int64_t seqNo)
 {
     m_market.insert_or_assign(underlyingId, market);
-    if (const auto found = m_listedOn.find(underlyingId); found != m_listedOn.end())
+    const auto found = m_listedOn.find(underlyingId);
+    if (found == m_listedOn.end())
     {
-        for (const std::uint32_t instrumentId : found->second)
+        return;
+    }
+    bool isDue = false;
+    for (const std::uint32_t instrumentId : found->second)
+    {
+        auto& instrument = m_instruments.at(instrumentId);
+        if (instrument.amounts->empty() || !hasMoved(instrument, m_priceLimit))
         {
-            if (auto& instrument = m_instruments.at(instrumentId); hasMoved(instrument, m_priceLimit))
+            continue;
+        }
+        if (m_executor != nullptr && instrument.unit.values != nullptr)
+        {
+            isDue = true;
+        }
+        else
+        {
+            reprice(instrument); // at once, as those who have it lack figures until then
+        }
+    }
+    if (!isDue)
+    {
+        return;
+    }
+    const auto [entry, isNew] = m_due.try_emplace(underlyingId, Due{ nullptr, seqNo, {} });
+    if (isNew)
+    {
+        m_turns.push_back(underlyingId);
+        startRepricing();
+    }
+    else if (entry->second.repricing != nullptr && !entry->second.next)
+    {
+        entry->second.next = seqNo;
+    }
+}
+
+void ScenarioBook::startRepricing()
+{
+    while (!m_turns.empty() && m_due.size() - m_turns.size() < LARGEST_REPRICING_COUNT)
+    {
+        const std::uint32_t underlyingId = m_turns.front();
+        m_turns.pop_front();
+        const auto repricing = std::make_shared<Repricing>();
+        repricing->underlyingId = underlyingId;
+        repricing->market = m_market.at(underlyingId);
+        repricing->pricer = m_pricer;
+        repricing->mailbox = m_mailbox;
+        for (const std::uint32_t instrumentId : m_listedOn.at(underlyingId))
+        {
+            auto& instrument = m_instruments.at(instrumentId);
+            if (instrument.unit.values != nullptr && hasMoved(instrument, m_priceLimit))
             {
-                reprice(instrument);
+                repricing->entries.push_back({ &instrument,
+                                               instrumentOf(*instrument.listed, m_underlyings.at(underlyingId),
+                                                            m_valuationTimeNs, instrument.futurePrice),
+                                               instrument.unit,
+                                               instrument.amounts,
+                                               {} });
+                instrument.repricing = repricing.get();
+                instrument.isShared = true;
             }
         }
+        if (repricing->entries.empty())
+        {
+            m_due.erase(underlyingId); // it has moved back, or nobody has anything on it any more
+            continue;
+        }
+        m_due.at(underlyingId).repricing = repricing;
+        const std::size_t steps = (repricing->entries.size() + Repricing::STEP - 1) / Repricing::STEP;
+        const std::size_t parts = std::min<std::size_t>(steps, m_executor->width());
+        repricing->parts = parts;
+        for (std::size_t i = 0; i < parts; ++i)
+        {
+            m_executor->submit(
+                [repricing, part = std::make_shared<Repricing::Part>()] { return repricing->work(*part); });
+        }
+    }
+}
+
+bool ScenarioBook::takeIn()
+{
+    if (m_due.empty())
+    {
+        return false;
+    }
+    std::shared_ptr<Repricing> repricing;
+    {
+        const std::lock_guard lock(m_mailbox->mutex);
+        if (m_mailbox->done.empty())
+        {
+            return false;
+        }
+        repricing = std::move(m_mailbox->done.front());
+        m_mailbox->done.erase(m_mailbox->done.begin());
+    }
+    if (repricing->hasFailed)
+    {
+        throw std::runtime_error("new prices could not be worked out");
+    }
+    auto& sums = repricing->sums;
+    const std::size_t scenarioCount = m_pricer->scenarioCount();
+    for (auto& entry : repricing->entries)
+    {
+        auto& instrument = *entry.instrument;
+        const bool isWanted = instrument.repricing == repricing.get();
+        if (!isWanted)
+        {
+            // It got another unit in the meantime, with which everyone's sums are up to date.
+            shift(sums, m_units, scenarioCount, entry.after, entry.before, *entry.amounts);
+            continue;
+        }
+        if (!instrument.isShared)
+        {
+            // Fills or orders came in the meantime. They are in the sums at the old prices.
+            AmountsOf before;
+            AmountsOf now;
+            for (const auto& [holder, amounts] : *entry.amounts)
+            {
+                const auto found = instrument.amounts->find(holder);
+                if (found == instrument.amounts->end() || !(found->second == amounts))
+                {
+                    before.emplace(holder, amounts);
+                }
+            }
+            for (const auto& [holder, amounts] : *instrument.amounts)
+            {
+                const auto found = entry.amounts->find(holder);
+                if (found == entry.amounts->end() || !(found->second == amounts))
+                {
+                    now.emplace(holder, amounts);
+                }
+            }
+            shift(sums, m_units, scenarioCount, entry.after, entry.before, before);
+            shift(sums, m_units, scenarioCount, entry.before, entry.after, now);
+        }
+        std::swap(instrument.unit, entry.after);
+        instrument.repricing = nullptr;
+        instrument.isShared = false;
+    }
+    for (const auto& [holder, by] : sums)
+    {
+        // Whoever has nothing any more has no sums, and by is then nothing either.
+        if (const auto found = m_totals.find(holder); found != m_totals.end())
+        {
+            auto& totals = found->second;
+            addSum(totals.sums.held, by.held);
+            addSum(totals.sums.worst, by.worst);
+            totals.tail.reset();
+            totals.tailWithOrders.reset();
+        }
+    }
+
+    const std::uint32_t underlyingId = repricing->underlyingId;
+    // To free all that takes a while too. What the book goes on sharing is not freed by it.
+    m_executor->submit([done = std::move(repricing)]() mutable {
+        done.reset();
+        return false;
+    });
+    const auto next = m_due.at(underlyingId).next;
+    m_due.erase(underlyingId);
+    if (next)
+    {
+        m_due.emplace(underlyingId, Due{ nullptr, *next, {} });
+        m_turns.push_back(underlyingId); // behind the others
+    }
+    startRepricing();
+    return true;
+}
+
+std::optional<std::int64_t> ScenarioBook::oldestDue() const
+{
+    std::optional<std::int64_t> oldest;
+    for (const auto& [id, due] : m_due)
+    {
+        oldest = std::min(oldest.value_or(due.since), due.since);
+    }
+    return oldest;
+}
+
+ScenarioBook::AmountsOf& ScenarioBook::changeable(Priced& instrument)
+{
+    if (std::exchange(instrument.isShared, false))
+    {
+        instrument.amounts = std::make_shared<AmountsOf>(*instrument.amounts);
+    }
+    return *instrument.amounts;
+}
+
+void ScenarioBook::withdraw(Priced& instrument)
+{
+    if (instrument.repricing != nullptr)
+    {
+        changeable(instrument);
+        instrument.repricing = nullptr;
     }
 }
 
@@ -123,16 +431,16 @@ void ScenarioBook::refresh()
 
 bool ScenarioBook::hasMoved(const Priced& instrument, const double limit) const
 {
-    if (instrument.unit.values.empty())
+    if (instrument.unit.values == nullptr)
     {
         return true; // it may have a price now
     }
     if (instrument.listed->type == InstrumentType::Future)
     {
-        return std::abs(instrument.futurePrice - instrument.usedFuturePrice) / instrument.usedFuturePrice > limit;
+        return std::abs(instrument.futurePrice - instrument.unit.futurePrice) / instrument.unit.futurePrice > limit;
     }
     const auto& market = m_market.at(instrument.listed->underlyingId);
-    const auto& used = instrument.used;
+    const auto& used = instrument.unit.market;
     double move = std::abs(market.spot - used.spot) / used.spot;
     if (instrument.listed->type == InstrumentType::Underlying)
     {
@@ -148,9 +456,9 @@ bool ScenarioBook::hasMoved(const Priced& instrument, const double limit) const
     return move > limit;
 }
 
-bool ScenarioBook::hasOrders(const Priced& instrument)
+bool ScenarioBook::hasOrders(const AmountsOf& amounts)
 {
-    return std::ranges::any_of(instrument.amounts,
+    return std::ranges::any_of(amounts,
                                [](const auto& entry) { return entry.second.bought != 0 || entry.second.sold != 0; });
 }
 
@@ -194,8 +502,8 @@ void ScenarioBook::setAccounts(const Accounts& accounts)
         {
             auto& instrument = m_instruments.at(instrumentId);
             const Amounts own = amountsOf(accountId, instrumentId);
-            clearUnits(own.bought != 0 || own.sold != 0);
-            addUnits(instrument, 1);
+            clear(m_units, m_pricer->scenarioCount(), own.bought != 0 || own.sold != 0);
+            add(m_units, instrument.unit, 1);
             for (const auto& holder : old)
             {
                 if (std::ranges::count(now, holder) == 0)
@@ -216,12 +524,12 @@ void ScenarioBook::setAccounts(const Accounts& accounts)
 
 std::optional<std::vector<double>> ScenarioBook::heldPnl(const Holder& holder) const
 {
-    return pnlOf(holder, &Totals::held);
+    return pnlOf(holder, &Sums::held);
 }
 
 std::optional<std::vector<double>> ScenarioBook::worstOrderPnl(const Holder& holder) const
 {
-    return pnlOf(holder, &Totals::worst);
+    return pnlOf(holder, &Sums::worst);
 }
 
 std::optional<TailRisk> ScenarioBook::tailOf(const Holder& holder)
@@ -249,13 +557,13 @@ std::optional<TailRisk> ScenarioBook::tailWith(const Holder& holder, const bool 
     const std::uint64_t* worst = nullptr;
     if (totals != nullptr)
     {
-        if (!totals->held.isUsable() || (withOrders && !totals->worst.isUsable()))
+        if (!totals->sums.held.isUsable() || (withOrders && !totals->sums.worst.isUsable()))
         {
             return std::nullopt;
         }
-        reach += totals->held.reach + (withOrders ? totals->worst.reach : 0.0);
-        held = totals->held.pnl.empty() ? nullptr : totals->held.pnl.data();
-        worst = !withOrders || totals->worst.pnl.empty() ? nullptr : totals->worst.pnl.data();
+        reach += totals->sums.held.reach + (withOrders ? totals->sums.worst.reach : 0.0);
+        held = totals->sums.held.pnl.empty() ? nullptr : totals->sums.held.pnl.data();
+        worst = !withOrders || totals->sums.worst.pnl.empty() ? nullptr : totals->sums.worst.pnl.data();
     }
     if (reach > LARGEST_SUM)
     {
@@ -293,24 +601,24 @@ std::optional<CheckedTrade> ScenarioBook::check(const std::uint32_t accountId, c
     }
     // One that nobody has is priced for this check alone.
     Priced alone;
-    const bool isHeld = !found->second.amounts.empty();
+    const bool isHeld = !found->second.amounts->empty();
     if (!isHeld)
     {
         alone.listed = found->second.listed;
         alone.futurePrice = found->second.futurePrice;
-        price(alone);
+        alone.unit = priced(alone);
     }
     const Priced& traded = isHeld ? found->second : alone;
-    if (traded.unit.values.empty())
+    if (traded.unit.values == nullptr)
     {
         return std::nullopt;
     }
-    clearUnits(false);
-    addUnits(traded, 1);
+    clear(m_units, m_pricer->scenarioCount(), false);
+    add(m_units, traded.unit, 1);
 
     const Holder own{ Holder::Kind::Account, accountId };
     const auto before = tailOf(own);
-    const auto after = tailWith(own, false, quantity, traded.largest);
+    const auto after = tailWith(own, false, quantity, traded.unit.largest);
     if (!before || !after)
     {
         return std::nullopt;
@@ -335,11 +643,11 @@ std::optional<CheckedTrade> ScenarioBook::check(const std::uint32_t accountId, c
             auto& kept = totals->second.tailWithOrders;
             if (!kept)
             {
-                kept = totals->second.worst.pnl.empty() ? held : tailWith(holder, true, 0, 0.0);
+                kept = totals->second.sums.worst.pnl.empty() ? held : tailWith(holder, true, 0, 0.0);
             }
             withOrders = kept;
         }
-        const auto withTrade = tailWith(holder, true, quantity, traded.largest);
+        const auto withTrade = tailWith(holder, true, quantity, traded.unit.largest);
         if (!held || !withOrders || !withTrade)
         {
             return std::nullopt;
@@ -349,7 +657,8 @@ std::optional<CheckedTrade> ScenarioBook::check(const std::uint32_t accountId, c
     return checked;
 }
 
-void ScenarioBook::follow(const RiskInputs& inputs, const Accounts& accounts, const OpenOrders::Quantities& open)
+void ScenarioBook::follow(const RiskInputs& inputs, const Accounts& accounts, const OpenOrders::Quantities& open,
+                          const std::int64_t seqNo)
 {
     setAccounts(accounts);
     for (const auto& [id, listed] : inputs.instruments)
@@ -363,7 +672,7 @@ void ScenarioBook::follow(const RiskInputs& inputs, const Accounts& accounts, co
     }
     for (const auto& [id, market] : inputs.market)
     {
-        setMarket(id, market);
+        setMarket(id, market, seqNo);
     }
     for (const auto& [key, quantity] : inputs.positions)
     {
@@ -400,7 +709,7 @@ std::vector<Holder> ScenarioBook::holders() const
     return holders;
 }
 
-std::optional<std::vector<double>> ScenarioBook::pnlOf(const Holder& holder, Sum Totals::* const sum) const
+std::optional<std::vector<double>> ScenarioBook::pnlOf(const Holder& holder, Sum Sums::* const sum) const
 {
     std::vector<double> pnl(m_pricer->scenarioCount(), 0.0);
     const auto found = m_totals.find(holder);
@@ -408,7 +717,7 @@ std::optional<std::vector<double>> ScenarioBook::pnlOf(const Holder& holder, Sum
     {
         return pnl;
     }
-    const Sum& profits = found->second.*sum;
+    const Sum& profits = found->second.sums.*sum;
     if (!profits.isUsable())
     {
         return std::nullopt;
@@ -443,7 +752,7 @@ ScenarioBook::Amounts ScenarioBook::amountsOf(const std::uint32_t accountId, con
     {
         return {};
     }
-    const auto& amounts = instrument->second.amounts;
+    const auto& amounts = *instrument->second.amounts;
     const auto found = amounts.find({ Holder::Kind::Account, accountId });
     return found != amounts.end() ? found->second : Amounts{};
 }
@@ -455,12 +764,12 @@ void ScenarioBook::changeAccount(const std::uint32_t accountId, const std::uint3
         return;
     }
     auto& instrument = m_instruments[instrumentId];
-    if (instrument.amounts.empty())
+    if (instrument.amounts->empty())
     {
-        price(instrument);
+        instrument.unit = priced(instrument);
     }
-    clearUnits(by.bought != 0 || by.sold != 0);
-    addUnits(instrument, 1);
+    clear(m_units, m_pricer->scenarioCount(), by.bought != 0 || by.sold != 0);
+    add(m_units, instrument.unit, 1);
     change(instrument, { Holder::Kind::Account, accountId }, by);
     for (const auto& holder : holdersOver(accountId))
     {
@@ -468,7 +777,7 @@ void ScenarioBook::changeAccount(const std::uint32_t accountId, const std::uint3
     }
 
     auto& instruments = m_instrumentsOf[accountId];
-    if (instrument.amounts.contains({ Holder::Kind::Account, accountId }))
+    if (instrument.amounts->contains({ Holder::Kind::Account, accountId }))
     {
         instruments.insert(instrumentId);
         return;
@@ -478,27 +787,34 @@ void ScenarioBook::changeAccount(const std::uint32_t accountId, const std::uint3
     {
         m_instrumentsOf.erase(accountId);
     }
-    if (instrument.amounts.empty())
+    if (instrument.amounts->empty())
     {
+        withdraw(instrument);
         instrument.unit = {};
     }
 }
 
 void ScenarioBook::change(Priced& instrument, const Holder& holder, const Amounts& by)
 {
-    const auto [entry, isNew] = instrument.amounts.try_emplace(holder);
+    auto& amountsOfAll = changeable(instrument);
+    const auto [entry, isNew] = amountsOfAll.try_emplace(holder);
     auto& amounts = entry->second;
     auto& totals = m_totals[holder];
     totals.instruments += isNew ? 1 : 0;
-    weigh(totals, instrument, amounts, false);
+    weigh(totals.sums, instrument.unit, amounts, false);
     amounts.held += by.held;
     amounts.bought += by.bought;
     amounts.sold += by.sold;
-    weigh(totals, instrument, amounts, true);
-    addPnl(totals, by);
+    weigh(totals.sums, instrument.unit, amounts, true);
+    addPnl(totals.sums, m_units, by);
+    if (by.held != 0 || totals.sums.held.unusable != 0)
+    {
+        totals.tail.reset();
+    }
+    totals.tailWithOrders.reset();
     if (amounts.isNothing())
     {
-        instrument.amounts.erase(entry);
+        amountsOfAll.erase(entry);
         if (--totals.instruments == 0)
         {
             m_totals.erase(holder);
@@ -509,114 +825,147 @@ void ScenarioBook::change(Priced& instrument, const Holder& holder, const Amount
 // Prices anew, and moves everyone who has the instrument from the old profits to the new ones.
 void ScenarioBook::reprice(Priced& instrument)
 {
-    if (instrument.amounts.empty())
+    if (instrument.amounts->empty())
     {
         return; // the first to have it has it priced
     }
-    for (const auto& [holder, amounts] : instrument.amounts)
-    {
-        weigh(m_totals.at(holder), instrument, amounts, false);
-    }
-    clearUnits(hasOrders(instrument));
-    addUnits(instrument, std::uint64_t{ 0 } - 1);
-    if (!rescale(instrument))
-    {
-        price(instrument);
-    }
-    addUnits(instrument, 1);
-    for (const auto& [holder, amounts] : instrument.amounts)
+    withdraw(instrument);
+    const Unit before = std::exchange(instrument.unit, priced(instrument));
+    clear(m_units, m_pricer->scenarioCount(), hasOrders(*instrument.amounts));
+    add(m_units, before, std::uint64_t{ 0 } - 1);
+    add(m_units, instrument.unit, 1);
+    for (const auto& [holder, amounts] : *instrument.amounts)
     {
         auto& totals = m_totals.at(holder);
-        weigh(totals, instrument, amounts, true);
-        addPnl(totals, amounts);
+        weigh(totals.sums, before, amounts, false);
+        weigh(totals.sums, instrument.unit, amounts, true);
+        addPnl(totals.sums, m_units, amounts);
+        totals.tail.reset();
+        totals.tailWithOrders.reset();
     }
 }
 
-// The returns of a stock or a future are those of the scenarios, whatever its price. False if there is more to do.
-bool ScenarioBook::rescale(Priced& instrument) const
+ScenarioBook::Unit ScenarioBook::priced(const Priced& instrument) const
 {
-    if (instrument.unit.values.empty() || !instrument.isScalable)
-    {
-        return false;
-    }
-    if (instrument.listed->type == InstrumentType::Future && instrument.futurePrice == 0.0)
-    {
-        return false; // it has lost its price
-    }
-    const auto& market = m_market.at(instrument.listed->underlyingId);
-    const double scale =
-        ScenarioPricer::scaleOf(instrumentOf(*instrument.listed, 0, m_valuationTimeNs, instrument.futurePrice), market);
-    if (!(scale / UNIT * instrument.largestValue <= LARGEST_SUM))
-    {
-        return false;
-    }
-    instrument.unit.scale = scale;
-    instrument.used = market;
-    instrument.usedFuturePrice = instrument.futurePrice;
-    instrument.largest = scale / UNIT * instrument.largestValue + 1.0;
-    return true;
-}
-
-void ScenarioBook::price(Priced& instrument) const
-{
-    instrument.unit = {};
-    instrument.largest = 0.0;
     if (!instrument.listed)
     {
-        return;
+        return {};
     }
     const auto underlying = m_underlyings.find(instrument.listed->underlyingId);
     const auto market = m_market.find(instrument.listed->underlyingId);
     const bool lacksPrice = instrument.listed->type == InstrumentType::Future && instrument.futurePrice == 0.0;
     if (underlying == m_underlyings.end() || market == m_market.end() || lacksPrice)
     {
-        return;
+        return {};
     }
     const auto listed = instrumentOf(*instrument.listed, underlying->second, m_valuationTimeNs, instrument.futurePrice);
-    auto unit = m_pricer->price(listed, market->second);
+    auto unit = rescaled(instrument.unit, listed, market->second);
+    return unit ? std::move(*unit) : unitOf(*m_pricer, listed, market->second);
+}
+
+// The returns of a stock or a future are those of the scenarios, whatever its price. Nothing if there is more to do.
+std::optional<ScenarioBook::Unit> ScenarioBook::rescaled(const Unit& unit, const Instrument& instrument,
+                                                         const UnderlyingMarket& market)
+{
+    if (unit.values == nullptr || !unit.isScalable)
+    {
+        return std::nullopt;
+    }
+    const double scale = ScenarioPricer::scaleOf(instrument, market);
+    if (!(scale / UNIT * unit.largestValue <= LARGEST_SUM))
+    {
+        return std::nullopt;
+    }
+    Unit now = unit;
+    now.scale = scale;
+    now.market = market;
+    now.futurePrice = instrument.price;
+    now.largest = scale / UNIT * unit.largestValue + 1.0; // for the rounding
+    return now;
+}
+
+ScenarioBook::Unit ScenarioBook::unitOf(const ScenarioPricer& pricer, const Instrument& instrument,
+                                        const UnderlyingMarket& market)
+{
+    auto pnl = pricer.price(instrument, market);
     double largestValue = 0.0;
-    bool isFinite = std::isfinite(unit.scale);
-    for (const float value : unit.values)
+    bool isFinite = std::isfinite(pnl.scale);
+    for (const float value : pnl.values)
     {
         largestValue = std::max(largestValue, std::abs(static_cast<double>(value)));
         isFinite = isFinite && std::isfinite(value);
     }
-    if (isFinite && unit.scale / UNIT * largestValue <= LARGEST_SUM)
+    if (!isFinite || !(pnl.scale / UNIT * largestValue <= LARGEST_SUM))
     {
-        instrument.unit = std::move(unit);
-        instrument.used = market->second;
-        instrument.usedFuturePrice = instrument.futurePrice;
-        instrument.isScalable = !isOption(listed.type);
-        instrument.largestValue = largestValue;
-        instrument.largest = instrument.unit.scale / UNIT * largestValue + 1.0; // for the rounding
+        return {};
+    }
+    return { pnl.scale,
+             std::make_shared<const std::vector<float>>(std::move(pnl.values)),
+             market,
+             instrument.price,
+             !isOption(instrument.type),
+             largestValue,
+             pnl.scale / UNIT * largestValue + 1.0 }; // for the rounding
+}
+
+void ScenarioBook::shift(std::map<Holder, Sums>& sums, Units& units, const std::size_t scenarioCount, const Unit& from,
+                         const Unit& to, const AmountsOf& amounts)
+{
+    if (amounts.empty())
+    {
+        return;
+    }
+    clear(units, scenarioCount, hasOrders(amounts));
+    add(units, from, std::uint64_t{ 0 } - 1);
+    add(units, to, 1);
+    for (const auto& [holder, had] : amounts)
+    {
+        auto& of = sums[holder];
+        weigh(of, from, had, false);
+        weigh(of, to, had, true);
+        addPnl(of, units, had);
     }
 }
 
-void ScenarioBook::clearUnits(const bool withLosses)
+void ScenarioBook::addSum(Sum& sum, const Sum& by)
 {
-    m_units.all.assign(m_pricer->scenarioCount(), 0);
-    m_units.hasLosses = withLosses;
+    if (!by.pnl.empty())
+    {
+        addTimes(sum.pnl, by.pnl, 1);
+    }
+    sum.reach += by.reach;
+    sum.unusable += by.unusable; // which wraps around if there are fewer
+}
+
+void ScenarioBook::clear(Units& units, const std::size_t scenarioCount, const bool withLosses)
+{
+    units.all.assign(scenarioCount, 0);
+    units.hasLosses = withLosses;
     if (withLosses)
     {
-        m_units.losses.assign(m_pricer->scenarioCount(), 0);
+        units.losses.assign(scenarioCount, 0);
     }
 }
 
-void ScenarioBook::addUnits(const Priced& instrument, const std::uint64_t times)
+void ScenarioBook::add(Units& units, const Unit& unit, const std::uint64_t times)
 {
-    const double size = instrument.unit.scale / UNIT;
-    const auto& values = instrument.unit.values;
+    if (unit.values == nullptr)
+    {
+        return;
+    }
+    const double size = unit.scale / UNIT;
+    const auto& values = *unit.values;
     const auto profitIn = [&](const std::size_t scenario) {
         return static_cast<std::int64_t>(std::llrint(size * static_cast<double>(values[scenario])));
     };
-    std::uint64_t* const all = m_units.all.data();
+    std::uint64_t* const all = units.all.data();
     for (std::size_t scenario = 0; scenario < values.size(); ++scenario)
     {
         all[scenario] += times * static_cast<std::uint64_t>(profitIn(scenario));
     }
-    if (m_units.hasLosses)
+    if (units.hasLosses)
     {
-        std::uint64_t* const losses = m_units.losses.data();
+        std::uint64_t* const losses = units.losses.data();
         for (std::size_t scenario = 0; scenario < values.size(); ++scenario)
         {
             losses[scenario] += times * static_cast<std::uint64_t>(std::min<std::int64_t>(profitIn(scenario), 0));
@@ -624,31 +973,29 @@ void ScenarioBook::addUnits(const Priced& instrument, const std::uint64_t times)
     }
 }
 
-void ScenarioBook::addPnl(Totals& totals, const Amounts& amounts) const
+void ScenarioBook::addPnl(Sums& sums, const Units& units, const Amounts& amounts)
 {
     if (amounts.held != 0)
     {
-        addTimes(totals.held.pnl, m_units.all, static_cast<std::uint64_t>(amounts.held));
-        totals.tail.reset();
+        addTimes(sums.held.pnl, units.all, static_cast<std::uint64_t>(amounts.held));
     }
-    totals.tailWithOrders.reset();
     // What is bought loses with the losses, and what is sold with the gains, which are all less the losses.
     if (amounts.bought != 0 || amounts.sold != 0)
     {
-        addTimes(totals.worst.pnl, m_units.losses, static_cast<std::uint64_t>(amounts.bought + amounts.sold));
-        addTimes(totals.worst.pnl, m_units.all, static_cast<std::uint64_t>(-amounts.sold));
+        addTimes(sums.worst.pnl, units.losses, static_cast<std::uint64_t>(amounts.bought + amounts.sold));
+        addTimes(sums.worst.pnl, units.all, static_cast<std::uint64_t>(-amounts.sold));
     }
 }
 
-void ScenarioBook::weigh(Totals& totals, const Priced& instrument, const Amounts& amounts, const bool isAdded)
+void ScenarioBook::weigh(Sums& sums, const Unit& unit, const Amounts& amounts, const bool isAdded)
 {
     const auto count = [&](Sum& sum, const Quantity quantity) {
         if (quantity == 0)
         {
             return;
         }
-        const double reach = std::abs(static_cast<double>(quantity)) * instrument.largest;
-        if (instrument.unit.values.empty() || reach > LARGEST_SUM)
+        const double reach = std::abs(static_cast<double>(quantity)) * unit.largest;
+        if (unit.values == nullptr || reach > LARGEST_SUM)
         {
             sum.unusable += isAdded ? 1 : std::size_t{ 0 } - 1;
         }
@@ -657,12 +1004,8 @@ void ScenarioBook::weigh(Totals& totals, const Priced& instrument, const Amounts
             sum.reach += isAdded ? reach : -reach;
         }
     };
-    count(totals.held, amounts.held);
-    count(totals.worst, amounts.bought + amounts.sold);
-    if (totals.held.unusable != 0)
-    {
-        totals.tail.reset();
-    }
+    count(sums.held, amounts.held);
+    count(sums.worst, amounts.bought + amounts.sold);
 }
 
 } // namespace org::limitless::riskeron::server

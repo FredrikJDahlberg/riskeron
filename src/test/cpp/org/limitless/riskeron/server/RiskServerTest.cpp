@@ -12,6 +12,7 @@
 
 #include <gtest/gtest.h>
 
+#include "ManualExecutor.hpp"
 #include "org/limitless/riskeron/FastCpuBackend.hpp"
 #include "org/limitless/riskeron/ReferenceBackend.hpp"
 #include "org/limitless/riskeron/server/Codec.hpp"
@@ -77,7 +78,7 @@ class FakeCluster
         Replica(FakeCluster& cluster, const BackendFactory& createBackend) :
           m_cluster(cluster),
           worker(createBackend),
-          server(SERVER, worker, *this)
+          server(SERVER, worker, pricing, *this)
         {}
 
         bool publish(const std::span<const char> message) override
@@ -93,6 +94,7 @@ class FakeCluster
 
         FakeCluster& m_cluster;
         ManualWorker worker;
+        ManualExecutor pricing;
         RiskServer server;
     };
 
@@ -175,8 +177,19 @@ class FakeCluster
         {
             const int work = leader().doWork();
             replicas[m_leader]->worker.compute();
+            replicas[m_leader]->pricing.finish();
             idle = work == 0 && inFlight.empty() ? idle + 1 : 0;
             sequenceInFlight(inFlight.size());
+        }
+    }
+
+    // Has the leader take in every price that there is.
+    void takeInPrices()
+    {
+        for (int i = 0; i < 10; ++i)
+        {
+            replicas[m_leader]->pricing.finish();
+            leader().doWork();
         }
     }
 
@@ -682,9 +695,10 @@ TEST_F(RiskServerTest, ASnapshotAndTheRestOfTheLogGiveTheSameState)
     play(3);
 
     ManualWorker worker(fastCpu);
+    ManualExecutor pricing;
     FakeCluster::Replica& publisher = *cluster->replicas[0];
-    RiskServer restored(SERVER, worker, publisher);
-    RiskServer replayed(SERVER, worker, publisher);
+    RiskServer restored(SERVER, worker, pricing, publisher);
+    RiskServer replayed(SERVER, worker, pricing, publisher);
     // A restore that starts over begins at record 0 again.
     restored.onRestore(records[0], 0);
     for (std::size_t i = 0; i < records.size(); ++i)
@@ -1850,6 +1864,7 @@ TEST_F(RiskServerTest, ChecksKeepUpWithEverythingOnTheLog)
                 cluster->leader().doWork(); // so that things change while the worker has a cut
                 break;
         }
+        cluster->takeInPrices();
         const auto orders = cluster->leader().state().orders().quantities(); // before this one
         const auto reply = ordered(*cluster, ++id, account, instrument, quantity);
         ASSERT_EQ(reply.status, sbe::CheckStatus::OK);
@@ -1875,6 +1890,35 @@ TEST_F(RiskServerTest, ChecksKeepUpWithEverythingOnTheLog)
     EXPECT_GT(decisions[sbe::CheckDecision::ACCEPTED], 100u);
     EXPECT_GT(decisions[sbe::CheckDecision::VALUE_AT_RISK_LIMIT], 100u);
     cluster->expectEqualStates();
+}
+
+// A check does not wait for prices that are being worked out, and says from which message on it may lack some.
+TEST_F(RiskServerTest, ChecksGoOnWhilePricesAreWorkedOut)
+{
+    auto cluster = readyCluster();
+    fill(*cluster, 5'000, 1, 100); // the stock of the first underlying
+    cluster->heartbeat();
+    cluster->settle();
+    const auto answer = [&](const std::uint64_t id) {
+        check(*cluster, id, 5'000, 1, 100);
+        cluster->leader().doWork();
+        cluster->sequenceInFlight(cluster->inFlight.size());
+        return checkReplies(*cluster).at(id);
+    };
+    const auto before = answer(1);
+    const auto spot = cluster->leader().state().inputs().market.at(1).spot;
+    setSpot(*cluster, 1, 2 * spot);
+    const auto priced = cluster->leader().state().lastInputSeqNo();
+    fill(*cluster, 5'000, 1, 100);
+
+    const auto meanwhile = answer(2);
+    EXPECT_EQ(meanwhile.cut, priced - 1);
+    EXPECT_EQ(meanwhile.before, before.after) << "the fill counts, at the old price";
+
+    cluster->takeInPrices();
+    const auto after = answer(3);
+    EXPECT_EQ(after.cut, cluster->leader().state().lastInputSeqNo());
+    EXPECT_NEAR(after.before, 2 * before.after, 1e-3);
 }
 
 TEST_F(RiskServerTest, WhatOneAccountLacksDoesNotStopTheOthers)

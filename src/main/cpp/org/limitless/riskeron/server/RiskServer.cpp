@@ -155,9 +155,10 @@ std::vector<char> resultMessage(const std::int64_t cut, const RiskSubject& subje
 
 } // namespace
 
-RiskServer::RiskServer(const std::int32_t sourceId, Worker& worker, LogPublisher& publisher) :
+RiskServer::RiskServer(const std::int32_t sourceId, Worker& worker, Executor& pricing, LogPublisher& publisher) :
   m_sourceId(sourceId),
   m_worker(worker),
+  m_pricing(pricing),
   m_publisher(publisher)
 {}
 
@@ -205,7 +206,7 @@ bool RiskServer::apply(const LogMessage& message)
             {
                 return false;
             }
-            updateBook([&](ScenarioBook& book) { book.setMarket(id, market); });
+            updateBook([&](ScenarioBook& book) { book.setMarket(id, market, seqNo); });
             return true;
         }
         case sbe::FuturePrice::sbeTemplateId(): {
@@ -424,12 +425,21 @@ void RiskServer::adopt(RunOutput& output)
     {
         return; // too late: they were replaced in the meantime
     }
+    if (m_book != nullptr)
+    {
+        // To free it takes a while.
+        m_pricing.submit([old = std::shared_ptr<ScenarioBook>(std::move(m_book))]() mutable {
+            old.reset();
+            return false;
+        });
+    }
     m_book = std::move(output.book);
     m_bookScenarios = output.scenarios;
     // Whatever was sequenced since the cut was given to the worker.
     updateBook([&](ScenarioBook& book) {
         const auto context = contextOfChecks();
-        book.follow(m_state.inputs(), *context.accounts, context.open);
+        book.priceOn(m_pricing);
+        book.follow(m_state.inputs(), *context.accounts, context.open, output.cut + 1);
     });
 }
 
@@ -523,7 +533,10 @@ int RiskServer::doWork()
         m_repliedQuery = seqNo;
         ++work;
     }
-    return work + answerCheck();
+    work += answerCheck();
+    // Prices come after the check, which need not wait for them, and one underlying at a time, for the sake of the log.
+    updateBook([&](ScenarioBook& book) { work += book.takeIn() ? 1 : 0; });
+    return work;
 }
 
 // One at a time: pricing an option in many scenarios takes a while, and the log has to be served.
@@ -642,8 +655,10 @@ std::optional<CheckAnswer> RiskServer::figuresOf(const TradeCheck& check)
             {
                 return without(CheckAnswer::Status::NoResult);
             }
-            return CheckAnswer{ CheckAnswer::Status::Ok, m_state.lastInputSeqNo(), m_book->valuationTimeNs(),
-                                checked->impact, decisionOf(check.accountId, checked->levels) };
+            const std::int64_t last = m_state.lastInputSeqNo();
+            const std::int64_t cut = std::min(last, m_book->oldestDue().value_or(last + 1) - 1);
+            return CheckAnswer{ CheckAnswer::Status::Ok, cut, m_book->valuationTimeNs(), checked->impact,
+                                decisionOf(check.accountId, checked->levels) };
         }
         catch (const std::exception& error)
         {

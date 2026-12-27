@@ -63,7 +63,7 @@ class Replica final
     Replica(const BackendFactory& createBackend, const bool logRuns) :
       m_logRuns(logRuns),
       m_worker(createBackend),
-      m_server(SOURCE_ID, m_worker, *this),
+      m_server(SOURCE_ID, m_worker, m_pricing, *this),
       m_application(configuration(*this), *this)
     {}
 
@@ -197,6 +197,7 @@ class Replica final
     std::int64_t m_loggedCut = 0;
     std::string m_fault;
     ThreadedWorker m_worker;
+    ThreadPool m_pricing;
     RiskServer m_server;
     Application m_application;
 };

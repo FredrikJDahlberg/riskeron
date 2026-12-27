@@ -37,8 +37,10 @@ can use prices of a moment ago.
 2. The limit for small moves, with stocks scaled and not priced. `refresh()` takes in what was left out. **Built.**
    Futures as a type of instrument, with a price of their own; the server has them already. **Built.**
 3. Trade checks use it. The worker makes one, and the leader has it follow the log. Every 10 s a new one takes its
-   place, because options age. Prices are still taken in on the log's thread. **Built.**
-4. Pricing on worker threads, with many options of one underlying shared out.
+   place, because options age. **Built.**
+4. Pricing on worker threads, with many options of one underlying shared out. They work out by how much each account's
+   sums change, so that the log's thread only adds that, however many options there are. Fills and orders that come
+   meanwhile count at the old prices, and are corrected for when the new ones are taken in. **Built.**
 5. Runs and queries read it. Then followers keep one.
 
 ## Measured
@@ -54,3 +56,12 @@ each, on one thread, in microseconds:
 | The same with a limit of 0.05 %, moves of up to 0.02 % | 0.3 | 836 | 1,235 |
 
 With the limit such a price takes 30 on average, against 682. All options at a new time take 84 ms.
+
+With five worker threads, a price that moves by 0.2 % holds up the log's thread for this long in all, and counts later:
+
+| | Before | Log's thread | Until it counts |
+|---|---|---|---|
+| A stock with 9 options, p50 | 669 | 93 | 630 |
+| p99 | 1,359 | 196 | 927 |
+| 5,000 instruments on one underlying, p50 | 272,014 | 870 | 59,211 |
+| p99 | 279,181 | 1,053 | 66,500 |

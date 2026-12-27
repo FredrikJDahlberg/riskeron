@@ -59,16 +59,18 @@ class LogPublisher
  * The leader's also has the newest cut computed, publishes the run, and answers queries.
  *
  * What the leader has sent is remembered only here, and forgotten when it loses the lead: the next leader sends
- * whatever the log then lacks. Single-threaded, but for the worker's own thread.
+ * whatever the log then lacks. Single-threaded, but for the threads of the worker
+ * and of the pricing.
  */
 class RiskServer
 {
   public:
     /**
      * @param sourceId the server's own; runs from others are skipped
-     * @param worker   and publisher: must outlive this
+     * @param worker   computes the runs. It, pricing and publisher must outlive this
+     * @param pricing  works out what new prices do to the figures for trade checks
      */
-    RiskServer(std::int32_t sourceId, Worker& worker, LogPublisher& publisher);
+    RiskServer(std::int32_t sourceId, Worker& worker, Executor& pricing, LogPublisher& publisher);
 
     // From the log, in its order.
 
@@ -133,6 +135,7 @@ class RiskServer
 
     std::int32_t m_sourceId;
     Worker& m_worker;
+    Executor& m_pricing;
     LogPublisher& m_publisher;
     RiskState m_state;
     std::uint64_t m_skipped = 0;
@@ -149,8 +152,8 @@ class RiskServer
     std::int64_t m_repliedCheck = NOTHING; // newest trade check answered in this term
     std::set<std::int64_t> m_accepted;     // checks for orders accepted in this term, until they have their replies
     OpenOrders m_acceptedOrders;           // of those
-    // Null, or of the present scenarios and up to date with the state but for its time. The worker makes it, and it
-    // follows the log from there.
+    // Null, or of the present scenarios and up to date with the state but for its time and prices being worked out. The
+    // worker makes it, and it follows the log from there.
     std::unique_ptr<ScenarioBook> m_book;
     std::shared_ptr<const ScenarioParameters> m_bookScenarios;
     bool m_isBookDue = false;                      // one was asked for, for checks alone

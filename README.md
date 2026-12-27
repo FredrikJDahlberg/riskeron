@@ -180,12 +180,13 @@ The fast backend uses 8 floats at a time when built for AVX2, with `-DRISKERON_A
   publishes the run.
 - **Queries** for an account or the book are answered from the last run completed before the query.
 - **Trade checks** ask what a trade would do to an account's value at risk and expected shortfall. The leader answers
-  with everything sequenced before its reply: fills, definitions, and prices but for moves of less than 0.05 %, which it
-  leaves out until they add up to that. Options are valued at a time that the reply names, about 10 s old at most. The
-  instrument need not be held. If something held cannot be valued, only checks that depend on it lack figures. After a
-  change of leader or of the scenario set, checks wait until the leader has made its figures. The reply gives the
-  figures and a *decision* by the account's [limits and status](#accounts-and-limits); stopping the order is up to
-  whoever asked. A check can also [open an order](#open-orders), which later checks then count.
+  with every fill and definition sequenced before the check, and with the prices up to the message that the reply names,
+  usually those of a millisecond ago. Moves of less than 0.05 % are left out until they add up to that. Options are
+  valued at a time that the reply names, about 10 s old at most. The instrument need not be held. If something held
+  cannot be valued, only checks that depend on it lack figures. After a change of leader or of the scenario set, checks
+  wait until the leader has made its figures. The reply gives the figures and a *decision* by the account's [limits and
+  status](#accounts-and-limits); stopping the order is up to whoever asked. A check can also [open an
+  order](#open-orders), which later checks then count.
 - **Failover:** a run counts once all of it is on the log, and then for every replica. A new leader computes the newest
   cut again if its run is missing, and answers the queries and trade checks that lack a reply. The leaders may have different backends.
 - **Without a working GPU** the server uses the CPU, and the run says so.
@@ -214,22 +215,31 @@ In the server, without the way through the log, with 10,000 scenarios, 50 accoun
 
 | | No open orders: p50 | p99 | p99.9 | 500 open orders: p50 | p99 | p99.9 |
 |---|---|---|---|---|---|---|
-| A check, after a new price and a fill | 101 | 128 | 148 | 143 | 173 | 192 |
-| A check that opens an order | 121 | 149 | 164 | 126 | 161 | 180 |
-| The first check after a run | 78 | 128 | 130 | 88 | 179 | 179 |
+| A check, after a new price and a fill | 102 | 118 | 128 | 145 | 164 | 177 |
+| A check that opens an order | 109 | 164 | 166 | 113 | 179 | 181 |
+| The first check after a run | 81 | 128 | 130 | 90 | 184 | 189 |
 
-The figures are kept up to date as the log comes in, which takes time before the next message is read:
+The figures are kept up to date as the log comes in. New prices are worked out by half of the processor's threads,
+several underlyings at a time and the options of one shared out. A check does not wait for that: it uses the prices that
+are ready, and `cut` in its reply says up to which message all are in. If an underlying gets several prices meanwhile,
+only the newest counts. With a price that moves by 0.2 %, and without open orders:
+
+| | 9 options on the stock: p50 | p99 | p99.9 | 5,000 instruments on one underlying: p50 | p99 | p99.9 |
+|---|---|---|---|---|---|---|
+| From the price until it counts | 630 | 927 | 1,039 | 59,211 | 66,500 | 66,620 |
+| Of that on the log's thread, when it arrives | 6 | 12 | 16 | 617 | 716 | 841 |
+| and when it is ready | 87 | 184 | 232 | 253 | 337 | 352 |
+
+Other work on the log's thread:
 
 | | No open orders: p50 | p99 | p99.9 | 500 open orders: p50 | p99 | p99.9 |
 |---|---|---|---|---|---|---|
-| A fill | 15 | 24 | 59 | 15 | 21 | 32 |
-| A price of a stock with 9 options, moved by up to 0.02 % | 1 | 815 | 1,265 | 1 | 969 | 1,265 |
-| The same, moved by 0.2 % | 700 | 1,398 | 1,492 | 809 | 1,672 | 1,693 |
-| Taking over a run | 31 | 1,144 | 1,153 | 31 | 1,605 | 1,638 |
+| A fill | 16 | 21 | 60 | 16 | 19 | 23 |
+| Taking over a run | 31 | 860 | 870 | 30 | 1,278 | 1,281 |
 
-A stock with thousands of options takes correspondingly longer for each move that counts. Every 10 s or so the worker
-makes the figures anew at the present time, which delays that run by about 0.1 s. Trades are priced in single precision,
-as `FastCpuBackend` does, whichever backend the leader has.
+The first price of an underlying that is held already, and those of futures, are taken in at once. Every 10 s or so the
+worker makes the figures anew at the present time, which delays that run by about 0.1 s. Trades are priced in single
+precision, as `FastCpuBackend` does, whichever backend the leader has.
 
 ### Open orders
 

@@ -90,6 +90,7 @@ set_source_files_properties(${MAIN_PATH}/FastCpuBackend.cpp ${MAIN_PATH}/detail/
 # The risk server's logic, still without seqeron: it takes messages as bytes. The codecs are generated, so SYSTEM.
 add_library(riskeron_server_core STATIC
         ${MAIN_PATH}/server/Accounts.cpp
+        ${MAIN_PATH}/server/Executor.cpp
         ${MAIN_PATH}/server/OpenOrders.cpp
         ${MAIN_PATH}/server/RiskServer.cpp
         ${MAIN_PATH}/server/RiskState.cpp
@@ -137,6 +138,7 @@ if(RISKERON_BUILD_TESTS)
             ${TEST_PATH}/ScenariosTest.cpp
             ${TEST_PATH}/StressTest.cpp
             ${TEST_PATH}/server/AccountsTest.cpp
+            ${TEST_PATH}/server/ExecutorTest.cpp
             ${TEST_PATH}/server/OpenOrdersTest.cpp
             ${TEST_PATH}/server/RiskServerTest.cpp
             ${TEST_PATH}/server/RiskStateTest.cpp

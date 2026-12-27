@@ -9,8 +9,11 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <string>
+#include <thread>
 #include <utility>
 
+#include "ManualExecutor.hpp"
 #include "org/limitless/riskeron/PreTradeRisk.hpp"
 #include "org/limitless/riskeron/ReferenceBackend.hpp"
 
@@ -72,6 +75,16 @@ class ScenarioBookTest : public testing::Test
         return book;
     }
 
+    // Takes in everything that is under way, and what follows from it.
+    static void settle(ScenarioBook& book, ManualExecutor& executor)
+    {
+        do
+        {
+            executor.finish();
+        } while (book.takeIn());
+        ASSERT_FALSE(book.oldestDue());
+    }
+
     static void expectEqual(ScenarioBook& actual, ScenarioBook& expected)
     {
         ASSERT_EQ(actual.holders(), expected.holders());
@@ -125,12 +138,22 @@ TEST_F(ScenarioBookTest, EqualsABookMadeAnewAfterAnyChanges)
     std::size_t withoutFigures = 0;
     std::size_t groups = 0;
     std::size_t compared = 0;
-    for (int round = 0; round < 30; ++round)
+    std::size_t takenIn = 0;
+    std::size_t refreshedMeanwhile = 0;
+    for (int round = 0; round < 60; ++round)
     {
         SCOPED_TRACE(round);
         Inputs inputs;
         // Every other book leaves out small moves, and has to take them in when told to.
-        auto book = emptyBook(0, round % 2 == 0 ? 0.0 : 0.2);
+        const bool isExact = round % 2 == 0;
+        ManualExecutor executor;
+        auto book = emptyBook(0, isExact ? 0.0 : 0.2);
+        // And half of them have prices worked out elsewhere, while other things change.
+        const bool isShared = round >= 30;
+        if (isShared)
+        {
+            book.priceOn(executor);
+        }
         for (int step = 1; step <= 300; ++step)
         {
             const Key key{ 1 + next(6), 1 + next(10) };
@@ -201,6 +224,14 @@ TEST_F(ScenarioBookTest, EqualsABookMadeAnewAfterAnyChanges)
                     break;
                 }
             }
+            for (std::uint32_t i = next(4); i > 0 && executor.waiting() > 0; --i)
+            {
+                executor.doStep(next(static_cast<std::uint32_t>(executor.waiting())));
+            }
+            if (next(3) == 0)
+            {
+                takenIn += book.takeIn() ? 1 : 0;
+            }
             if (step % 7 == 0)
             {
                 static_cast<void>(book.tailOf(BOOK)); // so that a kept figure can be wrong
@@ -208,7 +239,15 @@ TEST_F(ScenarioBookTest, EqualsABookMadeAnewAfterAnyChanges)
             if (step % 20 == 0)
             {
                 auto expected = bookOf(inputs);
-                book.refresh();
+                if (isShared && isExact && step % 40 == 0)
+                {
+                    ASSERT_NO_FATAL_FAILURE(settle(book, executor));
+                }
+                else
+                {
+                    refreshedMeanwhile += book.oldestDue() ? 1 : 0;
+                    book.refresh(); // overtakes what is under way
+                }
                 ASSERT_NO_FATAL_FAILURE(expectEqual(book, expected)) << "step " << step;
                 for (const auto& holder : book.holders())
                 {
@@ -228,10 +267,177 @@ TEST_F(ScenarioBookTest, EqualsABookMadeAnewAfterAnyChanges)
             book.setOpenOrders(key.first, key.second, {});
         }
         ASSERT_TRUE(book.holders().empty());
+        ASSERT_NO_FATAL_FAILURE(settle(book, executor));
+        ASSERT_TRUE(book.holders().empty());
     }
+    EXPECT_GT(takenIn, 200u);
+    EXPECT_GT(refreshedMeanwhile, 50u);
     EXPECT_GT(groups, 200u);
     EXPECT_GT(withoutFigures, 200u);
     EXPECT_GT(compared - withoutFigures, 500u);
+}
+
+// With many options, so that threads share them out, and all the time something else changes.
+TEST_F(ScenarioBookTest, ThreadsGiveTheSameToTheLastDigit)
+{
+    auto inputs = someInputs();
+    for (std::uint32_t id = 10; id < 90; ++id)
+    {
+        inputs.instruments[id] = { id % 2 == 0 ? InstrumentType::Call : InstrumentType::Put, 6, 20.0 + id, 100.0,
+                                   (10 + id) * DAY };
+        for (std::uint32_t account = 1; account <= 4; ++account)
+        {
+            inputs.positions[{ account, id }] = static_cast<std::int64_t>(id * account % 13) - 6;
+            inputs.open[{ account, id }] = { id % 3, account % 2 };
+        }
+    }
+    inputs.positions[{ 1, 2 }] = 100;
+    ThreadPool pool(4);
+    auto book = bookOf(inputs);
+    book.priceOn(pool);
+    const auto wait = [&] {
+        while (book.oldestDue())
+        {
+            if (!book.takeIn())
+            {
+                std::this_thread::yield();
+            }
+        }
+    };
+    for (std::uint32_t step = 0; step < 300; ++step)
+    {
+        auto& market = inputs.market[5 + step % 2];
+        market.spot *= step % 3 == 0 ? 1.01 : 0.995;
+        book.setMarket(5 + step % 2, market);
+        const Key key{ 1 + step % 4, 10 + step * 7 % 80 };
+        inputs.positions[key] += 3;
+        book.setPosition(key.first, key.second, inputs.positions[key]);
+        inputs.open[key] = { step % 5, 1 };
+        book.setOpenOrders(key.first, key.second, inputs.open[key]);
+        book.takeIn();
+        if (step % 50 == 49)
+        {
+            wait();
+            auto expected = bookOf(inputs);
+            ASSERT_NO_FATAL_FAILURE(expectEqual(book, expected)) << step;
+        }
+    }
+    inputs.market[6].spot *= 1.1;
+    book.setMarket(6, inputs.market[6]); // and ends with this under way
+}
+
+TEST_F(ScenarioBookTest, KeepsTheOldPricesUntilNewOnesAreTakenIn)
+{
+    auto inputs = someInputs();
+    inputs.positions = { { { 1, 1 }, 10 }, { { 1, 3 }, 10 }, { { 2, 4 }, 5 } };
+    auto book = bookOf(inputs);
+    ManualExecutor executor;
+    book.priceOn(executor);
+    const auto before = book.heldPnl(BOOK);
+    EXPECT_FALSE(book.oldestDue());
+
+    auto& market = inputs.market[6];
+    market.spot = 55.0;
+    book.setMarket(6, market, 101);
+    market.spot = 60.0;
+    book.setMarket(6, market, 102); // the first is under way already
+    market.spot = 61.0;
+    book.setMarket(6, market, 103);
+    EXPECT_EQ(book.heldPnl(BOOK), before);
+    EXPECT_FALSE(book.takeIn());
+    EXPECT_EQ(book.oldestDue(), 101);
+
+    executor.finish();
+    EXPECT_EQ(book.heldPnl(BOOK), before);
+    EXPECT_TRUE(book.takeIn());
+    EXPECT_EQ(book.oldestDue(), 102);
+    auto expected = bookOf([&] {
+        auto then = inputs;
+        then.market[6].spot = 55.0;
+        return then;
+    }());
+    expectEqual(book, expected);
+
+    executor.finish();
+    EXPECT_TRUE(book.takeIn());
+    EXPECT_FALSE(book.oldestDue()) << "102 was replaced by 103 before its turn";
+    auto last = bookOf(inputs);
+    expectEqual(book, last);
+}
+
+// Those who have what has no price lack figures, so that is not put off.
+TEST_F(ScenarioBookTest, AFirstPriceIsTakenInAtOnce)
+{
+    auto inputs = someInputs();
+    inputs.positions = { { { 1, 3 }, 10 } };
+    const auto market = inputs.market[6];
+    inputs.market.erase(6);
+    auto book = bookOf(inputs);
+    ManualExecutor executor;
+    book.priceOn(executor);
+    EXPECT_FALSE(book.tailOf(BOOK));
+    book.setMarket(6, market);
+    EXPECT_TRUE(book.tailOf(BOOK));
+    EXPECT_FALSE(book.oldestDue());
+}
+
+TEST_F(ScenarioBookTest, AnOptionCanLoseItsPriceAndGetItBack)
+{
+    auto inputs = someInputs();
+    inputs.positions = { { { 1, 3 }, 10 }, { { 2, 1 }, 10 } };
+    auto book = bookOf(inputs);
+    ManualExecutor executor;
+    book.priceOn(executor);
+    auto& market = inputs.market[6];
+    const double spot = std::exchange(market.spot, 1e30); // too much to be added up
+    book.setMarket(6, market);
+    EXPECT_TRUE(book.tailOf(BOOK));
+    settle(book, executor);
+    EXPECT_FALSE(book.tailOf(BOOK));
+    EXPECT_FALSE(book.tailOf({ Kind::Account, 1 }));
+    EXPECT_TRUE(book.tailOf({ Kind::Account, 2 }));
+    market.spot = spot;
+    book.setMarket(6, market);
+    settle(book, executor);
+    auto expected = bookOf(inputs);
+    expectEqual(book, expected);
+}
+
+// More underlyings than are worked on at a time take turns, and those that wait take the newest price.
+TEST_F(ScenarioBookTest, ManyUnderlyingsTakeTurns)
+{
+    std::vector<std::uint32_t> ids;
+    for (std::uint32_t id = 1; id <= 20; ++id)
+    {
+        ids.push_back(id);
+    }
+    const ScenarioSet scenarios({ .id = 1, .seed = 8, .count = 100, .shocks = { 20, { 0.02, 0.05 } } });
+    const auto pricer = std::make_shared<const ScenarioPricer>(scenarios);
+    ScenarioBook book(pricer, ids, 0);
+    ScenarioBook expected(pricer, ids, 0);
+    ManualExecutor executor;
+    book.priceOn(executor);
+    for (auto* const one : { &book, &expected })
+    {
+        for (const std::uint32_t id : ids)
+        {
+            one->setInstrument(id, { InstrumentType::Call, id, 50.0, 1.0, 50 * DAY });
+            one->setMarket(id, { 50.0, 0.2, 0.01, 0.0 });
+            one->setPosition(1, id, id);
+        }
+    }
+    for (const double spot : { 51.0, 52.0 })
+    {
+        for (const std::uint32_t id : ids)
+        {
+            book.setMarket(id, { spot, 0.2, 0.01, 0.0 }, 100 * static_cast<std::int64_t>(spot) + id);
+            expected.setMarket(id, { spot, 0.2, 0.01, 0.0 });
+        }
+    }
+    EXPECT_EQ(executor.waiting(), 8u);
+    EXPECT_EQ(book.oldestDue(), 5'101);
+    settle(book, executor);
+    expectEqual(book, expected);
 }
 
 TEST_F(ScenarioBookTest, AgreesWithTheReference)
