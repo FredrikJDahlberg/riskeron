@@ -44,11 +44,13 @@ class SyntheticFeed
     [[nodiscard]] std::vector<char> correlations(std::size_t part) const;
     [[nodiscard]] std::vector<char> accountDefinition(std::uint32_t index) const;
     [[nodiscard]] std::vector<char> marketData(std::uint32_t underlying, double spotFactor) const;
+    [[nodiscard]] std::vector<char> futurePrice(std::uint32_t future, double factor) const;
     [[nodiscard]] std::vector<char> fill(std::uint64_t index, std::uint32_t account, std::uint32_t instrument,
                                          std::int64_t quantity) const;
 
     std::uint64_t m_seed;
     std::uint32_t m_runIntervalMs;
+    std::uint32_t m_futureCount;
     SyntheticInputs m_inputs;
     std::vector<double> m_triangle; // the correlations as they are sent
     std::size_t m_correlationParts;

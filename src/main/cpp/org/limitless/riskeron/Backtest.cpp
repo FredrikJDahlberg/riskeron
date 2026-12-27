@@ -1,5 +1,6 @@
 #include "org/limitless/riskeron/Backtest.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <utility>
@@ -53,6 +54,11 @@ BacktestReport backtest(Backend& backend, const Portfolio& portfolio, const std:
     if (history.size() < 2 || firstDay > history.size() - 2)
     {
         throw std::invalid_argument("a backtest needs a day after the first");
+    }
+    if (std::ranges::any_of(portfolio.instruments,
+                            [](const Instrument& instrument) { return instrument.type == InstrumentType::Future; }))
+    {
+        throw std::invalid_argument("a backtest cannot have futures, whose own prices the history lacks");
     }
     for (const auto& market : history)
     {

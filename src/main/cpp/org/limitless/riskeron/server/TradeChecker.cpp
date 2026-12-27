@@ -394,11 +394,11 @@ std::optional<Instrument> TradeChecker::instrument(const std::uint32_t instrumen
         return std::nullopt;
     }
     const auto underlying = m_underlyings.find(then->second.underlyingId);
-    if (underlying == m_underlyings.end())
+    if (underlying == m_underlyings.end() || !m_cut.inputs->hasPrice(instrumentId))
     {
         return std::nullopt;
     }
-    return instrumentOf(then->second, underlying->second, m_cut.valuationTimeNs);
+    return instrumentOf(*m_cut.inputs, instrumentId, underlying->second, m_cut.valuationTimeNs);
 }
 
 } // namespace org::limitless::riskeron::server

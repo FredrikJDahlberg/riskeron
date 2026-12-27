@@ -9,7 +9,7 @@
 <sbe:messageSchema xmlns:sbe="http://fixprotocol.io/2016/sbe"
                    package="org.limitless.riskeron.sbe"
                    id="260"
-                   version="3"
+                   version="4"
                    semanticVersion="1.0"
                    description="Inputs and results of the risk engine"
                    byteOrder="littleEndian">
@@ -29,6 +29,7 @@
             <validValue name="UNDERLYING">0</validValue>
             <validValue name="CALL">1</validValue>
             <validValue name="PUT">2</validValue>
+            <validValue name="FUTURE" sinceVersion="4">3</validValue>
         </enum>
         <enum name="Scope" encodingType="uint8">
             <validValue name="ACCOUNT">0</validValue>
@@ -48,6 +49,7 @@
             <validValue name="NO_RESULT" description="The inputs are incomplete, or cannot be computed">1</validValue>
             <validValue name="UNKNOWN_INSTRUMENT">2</validValue>
             <validValue name="NO_SHOCK" description="The scenario set lacks the instrument's underlying">3</validValue>
+            <validValue name="NO_PRICE" sinceVersion="4" description="A future that has had no FuturePrice">4</validValue>
         </enum>
         <enum name="AccountStatus" encodingType="uint8" sinceVersion="3">
             <validValue name="ACTIVE">0</validValue>
@@ -68,7 +70,8 @@
 
     <!-- Inputs. An unusable one is skipped by every replica alike. -->
 
-    <!-- Defines an instrument, or redefines it. An UNDERLYING ignores strike and expiry. -->
+    <!-- Defines an instrument, or redefines it. An UNDERLYING ignores strike and expiry, a FUTURE the strike.
+         A future of another underlying than before, or that was something else, needs a new price. -->
     <sbe:message name="InstrumentDefinition" id="1">
         <field name="instrumentId" id="1" type="uint32"/>
         <field name="underlyingId" id="2" type="uint32"/>
@@ -254,5 +257,12 @@
          no order is opened. -->
     <sbe:message name="OrderClosed" id="15" sinceVersion="3">
         <field name="orderId" id="1" type="uint64"/>
+    </sbe:message>
+
+    <!-- An input: a future's own price, for one that is defined. The book has no figures while a future without a price is
+         held. -->
+    <sbe:message name="FuturePrice" id="16" sinceVersion="4">
+        <field name="price" id="1" type="double"/>
+        <field name="instrumentId" id="2" type="uint32"/>
     </sbe:message>
 </sbe:messageSchema>

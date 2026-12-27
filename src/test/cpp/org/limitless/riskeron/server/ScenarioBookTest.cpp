@@ -29,6 +29,7 @@ class ScenarioBookTest : public testing::Test
     {
         std::map<std::uint32_t, ListedInstrument> instruments;
         std::map<std::uint32_t, UnderlyingMarket> market;
+        std::map<std::uint32_t, double> futurePrices;
         std::map<Key, std::int64_t> positions;
         std::map<Key, OpenQuantity> open;
         Accounts accounts;
@@ -52,6 +53,10 @@ class ScenarioBookTest : public testing::Test
         for (const auto& [id, listed] : inputs.instruments)
         {
             book.setInstrument(id, listed);
+        }
+        for (const auto& [id, price] : inputs.futurePrices)
+        {
+            book.setFuturePrice(id, price);
         }
         for (const auto& [key, open] : inputs.open)
         {
@@ -83,14 +88,16 @@ class ScenarioBookTest : public testing::Test
         }
     }
 
-    // Stock 1 on underlying 5, stock 2 and options 3 and 4 on underlying 6.
+    // Stock 1 on underlying 5; stock 2, options 3 and 4 and future 5 on underlying 6.
     static Inputs someInputs()
     {
         Inputs inputs;
         inputs.instruments = { { 1, { InstrumentType::Underlying, 5, 0.0, 1.0, 0 } },
                                { 2, { InstrumentType::Underlying, 6, 0.0, 1.0, 0 } },
                                { 3, { InstrumentType::Call, 6, 52.0, 100.0, 60 * DAY } },
-                               { 4, { InstrumentType::Put, 6, 48.0, 100.0, 90 * DAY } } };
+                               { 4, { InstrumentType::Put, 6, 48.0, 100.0, 90 * DAY } },
+                               { 5, { InstrumentType::Future, 6, 0.0, 10.0, 30 * DAY } } };
+        inputs.futurePrices = { { 5, 50.4 } };
         inputs.market = { { 5, { 100.0, 0.2, 0.03, 0.0 } }, { 6, { 50.0, 0.3, 0.03, 0.01 } } };
         return inputs;
     }
@@ -124,13 +131,19 @@ TEST_F(ScenarioBookTest, EqualsABookMadeAnewAfterAnyChanges)
         for (int step = 1; step <= 300; ++step)
         {
             const Key key{ 1 + next(6), 1 + next(10) };
-            switch (next(12))
+            switch (next(13))
             {
                 case 0: {
                     // Underlying 8 has no shocks.
-                    const auto type = static_cast<InstrumentType>(next(3));
+                    const auto type = static_cast<InstrumentType>(next(4));
                     const ListedInstrument listed{ type, 5 + next(10) / 3, 40.0 + next(70), 1.0 + next(3),
                                                    static_cast<std::int64_t>(next(100)) * DAY };
+                    const auto before = inputs.instruments.find(key.second);
+                    if (before != inputs.instruments.end() &&
+                        (before->second.type != type || before->second.underlyingId != listed.underlyingId))
+                    {
+                        inputs.futurePrices.erase(key.second);
+                    }
                     inputs.instruments[key.second] = listed;
                     book.setInstrument(key.second, listed);
                     break;
@@ -169,6 +182,13 @@ TEST_F(ScenarioBookTest, EqualsABookMadeAnewAfterAnyChanges)
                     const OpenQuantity open{ next(3) * 7, next(3) * 5 };
                     inputs.open[key] = open;
                     book.setOpenOrders(key.first, key.second, open);
+                    break;
+                }
+                case 9: {
+                    // It may come before the definition.
+                    const double price = 50.0 + next(20) * 4.0;
+                    inputs.futurePrices[key.second] = price;
+                    book.setFuturePrice(key.second, price);
                     break;
                 }
                 default: {
@@ -218,13 +238,15 @@ TEST_F(ScenarioBookTest, AgreesWithTheReference)
     ASSERT_TRUE(inputs.accounts.define(1, { {}, SOME_LIMIT }));
     ASSERT_TRUE(inputs.accounts.define(2, { 1, SOME_LIMIT }));
     ASSERT_TRUE(inputs.accounts.define(3, { 1, {} }));
-    inputs.positions = { { { 1, 1 }, 100 }, { { 2, 2 }, 500 }, { { 2, 4 }, 5 }, { { 3, 3 }, -7 }, { { 4, 1 }, -30 } };
+    inputs.positions = { { { 1, 1 }, 100 }, { { 2, 2 }, 500 }, { { 2, 4 }, 5 },
+                         { { 3, 3 }, -7 },  { { 4, 1 }, -30 }, { { 4, 5 }, 12 } };
     auto book = bookOf(inputs);
 
     const auto expect = [&](const Holder& holder, const std::vector<std::uint32_t>& accounts) {
         RiskInputs reference;
         reference.instruments = inputs.instruments;
         reference.market = inputs.market;
+        reference.futurePrices = inputs.futurePrices;
         reference.market[7] = { 10.0, 0.2, 0.0, 0.0 };
         ScenarioParameters parameters;
         parameters.underlyingIds = m_underlyingIds;
@@ -289,7 +311,8 @@ TEST_F(ScenarioBookTest, LeavingOutSmallMovesIsWrongByNoMoreThanTheLimit)
     auto inputs = someInputs();
     inputs.instruments.clear();
     std::uint32_t id = 0;
-    for (const auto type : { InstrumentType::Underlying, InstrumentType::Call, InstrumentType::Put })
+    for (const auto type :
+         { InstrumentType::Underlying, InstrumentType::Call, InstrumentType::Put, InstrumentType::Future })
     {
         for (const double strike : { 40.0, 49.5, 50.0, 50.5, 60.0 })
         {
@@ -304,6 +327,11 @@ TEST_F(ScenarioBookTest, LeavingOutSmallMovesIsWrongByNoMoreThanTheLimit)
     for (const auto& [instrumentId, listed] : inputs.instruments)
     {
         book.setInstrument(instrumentId, listed);
+        if (listed.type == InstrumentType::Future)
+        {
+            inputs.futurePrices[instrumentId] = 50.0;
+            book.setFuturePrice(instrumentId, 50.0);
+        }
         // An account for each, with an order the other way.
         inputs.positions[{ instrumentId, instrumentId }] = 1;
         inputs.open[{ instrumentId, instrumentId }] = { 0, 1 };
@@ -324,6 +352,11 @@ TEST_F(ScenarioBookTest, LeavingOutSmallMovesIsWrongByNoMoreThanTheLimit)
         market.spot *= step < 30 ? 1.0 + 0.8 * LIMIT * next() : 1.0;
         market.volatility += 0.002 * next();
         book.setMarket(6, market);
+        for (auto& [instrumentId, price] : inputs.futurePrices)
+        {
+            price *= 1.0 + 0.8 * LIMIT * next();
+            book.setFuturePrice(instrumentId, price);
+        }
         const auto expected = bookOf(inputs);
         for (const auto& [instrumentId, listed] : inputs.instruments)
         {
@@ -336,7 +369,7 @@ TEST_F(ScenarioBookTest, LeavingOutSmallMovesIsWrongByNoMoreThanTheLimit)
             for (std::size_t i = 0; i < held.size(); ++i)
             {
                 const double shocked = std::exp(m_scenarios->spotLogReturn(0)[i]);
-                const double factor = listed.type == InstrumentType::Underlying
+                const double factor = !isOption(listed.type)
                                           ? std::abs(shocked - 1.0)
                                           : std::max(1.0, shocked * std::max(1.0, m_scenarios->volatilityFactor(0)[i]));
                 // The move is of the price before, and the kernel's rounding comes to 1e-6 of the price for each side.

@@ -41,15 +41,35 @@ struct RiskInputs
 {
     std::map<std::uint32_t, ListedInstrument> instruments;
     std::map<std::uint32_t, UnderlyingMarket> market;
+    std::map<std::uint32_t, double> futurePrices;                              // by instrument, only of futures
     std::map<std::pair<std::uint32_t, std::uint32_t>, std::int64_t> positions; // of account and instrument; 0 stays
     std::shared_ptr<const ScenarioParameters> scenarios;                       // null until a set is complete
 
-    /** Whether there is a market and a shock for every instrument held, and a market for every other shock. */
+    /** Whether every instrument held can be valued, and there is a market for every shock. */
     [[nodiscard]] bool canBeValued() const;
+
+    /** Whether there are scenarios with a shock for the instrument, and a price if it is a future. */
+    [[nodiscard]] bool canBeValued(const std::uint32_t instrumentId) const
+    {
+        return hasShock(instrumentId) && hasPrice(instrumentId);
+    }
+
+    /** @param instrumentId one that is defined, here and below */
+    [[nodiscard]] bool hasShock(std::uint32_t instrumentId) const;
+
+    /** False only for a future that has had no price. */
+    [[nodiscard]] bool hasPrice(std::uint32_t instrumentId) const;
 };
 
-/** @param underlying its index in the market */
+/**
+ * @param underlying  its index in the market
+ * @param futurePrice ignored unless it is a future
+ */
 [[nodiscard]] Instrument instrumentOf(const ListedInstrument& listed, std::uint32_t underlying,
+                                      std::int64_t valuationTimeNs, double futurePrice);
+
+/** Of the instrument with this id. */
+[[nodiscard]] Instrument instrumentOf(const RiskInputs& inputs, std::uint32_t instrumentId, std::uint32_t underlying,
                                       std::int64_t valuationTimeNs);
 
 /** The inputs of a run in the library's terms. */
@@ -145,6 +165,7 @@ class RiskState
 
     bool onInstrument(std::int64_t seqNo, std::uint32_t instrumentId, const ListedInstrument& instrument);
     bool onMarket(std::int64_t seqNo, std::uint32_t underlyingId, const UnderlyingMarket& market);
+    bool onFuturePrice(std::int64_t seqNo, std::uint32_t instrumentId, double price);
     bool onFill(std::int64_t seqNo, std::uint32_t accountId, std::uint32_t instrumentId, std::int64_t quantity,
                 std::optional<std::uint64_t> orderId = std::nullopt);
 

@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -105,11 +106,16 @@ TEST(RiskState, KnowsWhetherItsInputsCanBeValued)
         for (std::int64_t seqNo = 1; seqNo <= 60; ++seqNo)
         {
             const bool before = state.canBeValued();
-            switch (next(8))
+            switch (next(9))
             {
                 case 0:
                 case 1:
-                    state.onInstrument(seqNo, next(6), { InstrumentType::Underlying, next(4), 0.0, 1.0, 0 });
+                    state.onInstrument(
+                        seqNo, next(6),
+                        { next(3) == 0 ? InstrumentType::Future : InstrumentType::Underlying, next(4), 0.0, 1.0, 0 });
+                    break;
+                case 7:
+                    state.onFuturePrice(seqNo, next(6), 100.0);
                     break;
                 case 2:
                 case 3:
@@ -185,6 +191,38 @@ TEST(RiskState, ModelIsInTheOrderOfTheScenarioSet)
     EXPECT_NO_THROW(validate(model.portfolio, model.market));
 }
 
+TEST(RiskState, AHeldFutureNeedsAPriceOfItsOwn)
+{
+    auto state = smallState();
+    const ListedInstrument future{ InstrumentType::Future, 5, 0.0, 10.0, 2 * YEAR };
+    ASSERT_TRUE(state.onInstrument(8, 12, future));
+    EXPECT_TRUE(state.canBeValued()) << "nobody holds it";
+    ASSERT_TRUE(state.onFill(9, 1'001, 12, 2));
+    EXPECT_FALSE(state.canBeValued());
+    EXPECT_FALSE(state.onFuturePrice(10, 12, 0.0));
+    EXPECT_FALSE(state.onFuturePrice(10, 12, NOT_A_NUMBER));
+    ASSERT_TRUE(state.onFuturePrice(10, 12, 101.5));
+    EXPECT_TRUE(state.canBeValued());
+
+    const auto restored = RiskState::deserialize(state.serialize());
+    EXPECT_EQ(restored.serialize(), state.serialize());
+    const auto model = modelOf(restored.inputs(), YEAR);
+    const auto found = std::ranges::find(model.portfolio.instruments, InstrumentType::Future, &Instrument::type);
+    ASSERT_NE(found, model.portfolio.instruments.end());
+    EXPECT_EQ(found->price, 101.5);
+    EXPECT_DOUBLE_EQ(found->expiryYears, 1.0);
+    EXPECT_NO_THROW(validate(model.portfolio, model.market));
+
+    // The same contract keeps its price, another one does not.
+    auto changed = future;
+    changed.multiplier = 20.0;
+    ASSERT_TRUE(state.onInstrument(11, 12, changed));
+    EXPECT_TRUE(state.canBeValued());
+    changed.underlyingId = 3;
+    ASSERT_TRUE(state.onInstrument(12, 12, changed));
+    EXPECT_FALSE(state.canBeValued());
+}
+
 TEST(RiskState, SkipsUnusableInputs)
 {
     auto state = smallState();
@@ -194,6 +232,9 @@ TEST(RiskState, SkipsUnusableInputs)
     EXPECT_FALSE(state.onMarket(8, 5, { 0.0, 0.2, 0.0, 0.0 }));
     EXPECT_FALSE(state.onMarket(8, 5, { 1.0, -0.2, 0.0, 0.0 }));
     EXPECT_FALSE(state.onMarket(8, 5, { 1.0, 0.2, NOT_A_NUMBER, 0.0 }));
+    EXPECT_FALSE(state.onInstrument(8, 12, { static_cast<InstrumentType>(4), 5, 1.0, 1.0, 0 }));
+    EXPECT_FALSE(state.onFuturePrice(8, 99, 100.0)) << "not defined";
+    EXPECT_FALSE(state.onFuturePrice(8, 10, 100.0)) << "a stock";
     EXPECT_FALSE(state.onFill(8, 1'001, 99, 1)) << "not defined";
     EXPECT_FALSE(state.onFill(8, 1'001, 10, std::numeric_limits<std::int64_t>::max())) << "overflow";
     EXPECT_FALSE(state.onScenarioSet(8, scenariosOf(2, {}), 0));

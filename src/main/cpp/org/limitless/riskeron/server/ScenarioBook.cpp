@@ -58,6 +58,10 @@ void ScenarioBook::setInstrument(const std::uint32_t instrumentId, const ListedI
     if (instrument.listed)
     {
         m_listedOn[instrument.listed->underlyingId].erase(instrumentId);
+        if (instrument.listed->underlyingId != listed.underlyingId || instrument.listed->type != listed.type)
+        {
+            instrument.futurePrice = 0.0; // as in RiskState
+        }
     }
     m_listedOn[listed.underlyingId].insert(instrumentId);
     instrument.listed = listed;
@@ -72,11 +76,21 @@ void ScenarioBook::setMarket(const std::uint32_t underlyingId, const UnderlyingM
     {
         for (const std::uint32_t instrumentId : found->second)
         {
-            if (auto& instrument = m_instruments.at(instrumentId); hasMoved(instrument, market, m_priceLimit))
+            if (auto& instrument = m_instruments.at(instrumentId); hasMoved(instrument, m_priceLimit))
             {
                 reprice(instrument);
             }
         }
+    }
+}
+
+void ScenarioBook::setFuturePrice(const std::uint32_t instrumentId, const double price)
+{
+    auto& instrument = m_instruments[instrumentId];
+    instrument.futurePrice = price;
+    if (hasMoved(instrument, m_priceLimit))
+    {
+        reprice(instrument);
     }
 }
 
@@ -100,24 +114,24 @@ void ScenarioBook::refresh()
 {
     for (auto& [id, instrument] : m_instruments)
     {
-        if (!instrument.listed)
-        {
-            continue;
-        }
-        const auto market = m_market.find(instrument.listed->underlyingId);
-        if (market != m_market.end() && hasMoved(instrument, market->second, 0.0))
+        if (hasMoved(instrument, 0.0))
         {
             reprice(instrument);
         }
     }
 }
 
-bool ScenarioBook::hasMoved(const Priced& instrument, const UnderlyingMarket& market, const double limit) const
+bool ScenarioBook::hasMoved(const Priced& instrument, const double limit) const
 {
     if (instrument.unit.values.empty())
     {
         return true; // it may have a price now
     }
+    if (instrument.listed->type == InstrumentType::Future)
+    {
+        return std::abs(instrument.futurePrice - instrument.usedFuturePrice) / instrument.usedFuturePrice > limit;
+    }
+    const auto& market = m_market.at(instrument.listed->underlyingId);
     const auto& used = instrument.used;
     double move = std::abs(market.spot - used.spot) / used.spot;
     if (instrument.listed->type == InstrumentType::Underlying)
@@ -129,7 +143,7 @@ bool ScenarioBook::hasMoved(const Priced& instrument, const UnderlyingMarket& ma
         return true;
     }
     // No option gains or loses more with volatility than 0.4 * spot * sqrt(time) for each unit of it.
-    const double years = std::max(instrumentOf(*instrument.listed, 0, m_valuationTimeNs).expiryYears, 0.0);
+    const double years = std::max(instrumentOf(*instrument.listed, 0, m_valuationTimeNs, 0.0).expiryYears, 0.0);
     move += 0.4 * std::sqrt(years) * std::abs(market.volatility - used.volatility);
     return move > limit;
 }
@@ -370,7 +384,7 @@ void ScenarioBook::reprice(Priced& instrument)
     }
 }
 
-// A stock's returns are those of the scenarios, whatever its price. False if there is more to do.
+// The returns of a stock or a future are those of the scenarios, whatever its price. False if there is more to do.
 bool ScenarioBook::rescale(Priced& instrument) const
 {
     if (instrument.unit.values.empty() || !instrument.isScalable)
@@ -378,13 +392,15 @@ bool ScenarioBook::rescale(Priced& instrument) const
         return false;
     }
     const auto& market = m_market.at(instrument.listed->underlyingId);
-    const double scale = ScenarioPricer::scaleOf(instrumentOf(*instrument.listed, 0, m_valuationTimeNs), market);
+    const double scale =
+        ScenarioPricer::scaleOf(instrumentOf(*instrument.listed, 0, m_valuationTimeNs, instrument.futurePrice), market);
     if (!(scale / UNIT * instrument.largestValue <= LARGEST_SUM))
     {
         return false;
     }
     instrument.unit.scale = scale;
     instrument.used = market;
+    instrument.usedFuturePrice = instrument.futurePrice;
     instrument.largest = scale / UNIT * instrument.largestValue + 1.0;
     return true;
 }
@@ -399,11 +415,12 @@ void ScenarioBook::price(Priced& instrument) const
     }
     const auto underlying = m_underlyings.find(instrument.listed->underlyingId);
     const auto market = m_market.find(instrument.listed->underlyingId);
-    if (underlying == m_underlyings.end() || market == m_market.end())
+    const bool lacksPrice = instrument.listed->type == InstrumentType::Future && instrument.futurePrice == 0.0;
+    if (underlying == m_underlyings.end() || market == m_market.end() || lacksPrice)
     {
         return;
     }
-    const auto listed = instrumentOf(*instrument.listed, underlying->second, m_valuationTimeNs);
+    const auto listed = instrumentOf(*instrument.listed, underlying->second, m_valuationTimeNs, instrument.futurePrice);
     auto unit = m_pricer->price(listed, market->second);
     double largestValue = 0.0;
     bool isFinite = std::isfinite(unit.scale);
@@ -416,7 +433,8 @@ void ScenarioBook::price(Priced& instrument) const
     {
         instrument.unit = std::move(unit);
         instrument.used = market->second;
-        instrument.isScalable = listed.type == InstrumentType::Underlying;
+        instrument.usedFuturePrice = instrument.futurePrice;
+        instrument.isScalable = !isOption(listed.type);
         instrument.largestValue = largestValue;
         instrument.largest = instrument.unit.scale / UNIT * largestValue + 1.0; // for the rounding
     }

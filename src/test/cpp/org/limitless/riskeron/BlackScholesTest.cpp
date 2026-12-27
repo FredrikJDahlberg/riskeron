@@ -110,5 +110,21 @@ TEST(BlackScholes, UnderlyingIsWorthItsSpot)
     EXPECT_DOUBLE_EQ(stock.gamma, 0.0);
 }
 
+TEST(BlackScholes, AFutureIsWorthNothingAndMovesWithTheUnderlying)
+{
+    const UnderlyingMarket market{ 100.0, 0.2, 0.05, 0.0 };
+    const Instrument future{ .type = InstrumentType::Future, .expiryYears = 0.25, .price = 101.5 };
+    EXPECT_EQ(price(future, market), 0.0);
+    const auto value = valuate(future, market);
+    EXPECT_EQ(value.value, 0.0);
+    EXPECT_DOUBLE_EQ(value.delta * market.spot, 101.5);
+    EXPECT_EQ(value.gamma, 0.0);
+    EXPECT_EQ(value.vega, 0.0);
+    EXPECT_EQ(value.theta, 0.0);
+    auto expired = future;
+    expired.expiryYears = 0.0;
+    EXPECT_EQ(valuate(expired, market).delta, 0.0);
+}
+
 } // namespace
 } // namespace org::limitless::riskeron

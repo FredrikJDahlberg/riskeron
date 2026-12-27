@@ -24,6 +24,8 @@ sbe::InstrumentKind::Value kindOf(const InstrumentType type)
             return sbe::InstrumentKind::CALL;
         case InstrumentType::Put:
             return sbe::InstrumentKind::PUT;
+        case InstrumentType::Future:
+            return sbe::InstrumentKind::FUTURE;
         case InstrumentType::Underlying:
             break;
     }
@@ -35,6 +37,7 @@ sbe::InstrumentKind::Value kindOf(const InstrumentType type)
 SyntheticFeed::SyntheticFeed(const SyntheticSize& size, const std::uint64_t seed, const std::uint32_t runIntervalMs) :
   m_seed(seed),
   m_runIntervalMs(runIntervalMs),
+  m_futureCount(size.futures),
   m_inputs(syntheticInputs(size, seed))
 {
     if (size.underlyings > MAX_UNDERLYINGS)
@@ -52,7 +55,7 @@ SyntheticFeed::SyntheticFeed(const SyntheticSize& size, const std::uint64_t seed
 
 std::uint64_t SyntheticFeed::setupCount() const
 {
-    return m_inputs.portfolio.instruments.size() + 1 + m_correlationParts + m_inputs.market.size() +
+    return m_inputs.portfolio.instruments.size() + 1 + m_correlationParts + m_inputs.market.size() + m_futureCount +
            m_inputs.portfolio.accountCount + 1 + m_inputs.portfolio.positions.size();
 }
 
@@ -88,6 +91,11 @@ std::vector<char> SyntheticFeed::message(const std::uint64_t index, const std::i
         return marketData(static_cast<std::uint32_t>(i), 1.0);
     }
     i -= m_inputs.market.size();
+    if (i < m_futureCount)
+    {
+        return futurePrice(static_cast<std::uint32_t>(i), 1.0);
+    }
+    i -= m_futureCount;
     if (i <= accountCount)
     {
         return accountDefinition(static_cast<std::uint32_t>(i));
@@ -108,8 +116,11 @@ std::vector<char> SyntheticFeed::message(const std::uint64_t index, const std::i
         return fill(index, random[0] % accountCount, static_cast<std::uint32_t>(random[1] % instruments.size()),
                     random[3] % 2 == 0 ? lots : -lots);
     }
-    return marketData(static_cast<std::uint32_t>(i % m_inputs.market.size()),
-                      std::exp(0.02 * (random[0] * 0x1p-32 - 0.5)));
+    const double factor = std::exp(0.02 * (random[0] * 0x1p-32 - 0.5));
+    const std::size_t moved = i % (m_inputs.market.size() + m_futureCount);
+    return moved < m_inputs.market.size()
+               ? marketData(static_cast<std::uint32_t>(moved), factor)
+               : futurePrice(static_cast<std::uint32_t>(moved - m_inputs.market.size()), factor);
 }
 
 std::vector<char> SyntheticFeed::tradeCheck(const std::uint64_t index, const std::uint64_t correlationId) const
@@ -181,6 +192,15 @@ std::vector<char> SyntheticFeed::marketData(const std::uint32_t underlying, cons
             .volatility(market.volatility)
             .rate(market.rate)
             .dividendYield(market.dividendYield);
+    });
+}
+
+std::vector<char> SyntheticFeed::futurePrice(const std::uint32_t future, const double factor) const
+{
+    const auto& instruments = m_inputs.portfolio.instruments;
+    const std::size_t index = instruments.size() - m_futureCount + future;
+    return encoded<sbe::FuturePrice>([&](sbe::FuturePrice& message) {
+        message.price(instruments[index].price * factor).instrumentId(static_cast<std::uint32_t>(index + 1));
     });
 }
 

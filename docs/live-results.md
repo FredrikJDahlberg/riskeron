@@ -20,7 +20,8 @@ use prices of a moment ago.
 - **Small moves are skipped:** below about 0.05 %, measured from the price last used and not from the last one received.
   Delta lies between 0 and 1, so an option is wrong by no more than about that share of the underlying's price in any
   scenario, however close its expiry. A change of volatility counts as the move of the price that can do as much.
-- **Stocks and futures** move in proportion to their price and need no pricing, only another scale.
+- **Stocks and futures** move in proportion to their price and need no pricing, only another scale. A future has a price
+  of its own, so a new spot does not touch it.
 - **Options also age,** so they are repriced now and then without a new price.
 - **The last price stays good** however old it is. Whether silence is normal follows from the market being open or closed,
   and from the feed being connected, not from the age of a price.
@@ -33,8 +34,8 @@ use prices of a moment ago.
 
 1. `ScenarioBook`: the kept results, without a limit for small moves. Its test makes a book anew after any changes and
    expects the same to the last digit. **Built.**
-2. The limit for small moves, with stocks scaled and not priced. `refresh()` takes in what was left out. **Built.** Then
-   futures as a type of instrument.
+2. The limit for small moves, with stocks scaled and not priced. `refresh()` takes in what was left out. **Built.**
+   Futures as a type of instrument, with a price of their own; the server has them already. **Built.**
 3. Trade checks use it, in place of `TradeChecker` and its preparation.
 4. Pricing on worker threads, with many options of one underlying shared out.
 5. Runs and queries read it. Then followers keep one.

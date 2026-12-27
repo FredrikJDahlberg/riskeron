@@ -4,9 +4,9 @@
 // ends, so both need the same settings, and so does a restarted one. See the readme.
 //
 // Environment: SEQERON_NODE_MEMBER_ID (default 0), SEQERON_AERON_DIR, SEQERON_IDLE_STRATEGY, RISKERON_FEED_NAME
-// (default RISK-FEED-A), and RISKERON_FEED_ with UNDERLYINGS, INSTRUMENTS, ACCOUNTS, POSITIONS (per account),
-// SCENARIOS, SEED, RUN_INTERVAL_MS (1000), RATE (messages a second once the portfolio is there, 100), QUERY_INTERVAL_MS
-// (1000).
+// (default RISK-FEED-A), and RISKERON_FEED_ with UNDERLYINGS, INSTRUMENTS (all of them), FUTURES (how many of those
+// are futures, one for each underlying), ACCOUNTS, POSITIONS (per account), SCENARIOS, SEED, RUN_INTERVAL_MS (1000),
+// RATE (messages a second once the portfolio is there, 100), QUERY_INTERVAL_MS (1000).
 
 #include <algorithm>
 #include <cstdint>
@@ -51,11 +51,16 @@ std::uint32_t setting(const std::string& name, const std::uint32_t fallback)
 SyntheticSize sizeFromSettings()
 {
     const SyntheticSize defaults;
-    return { .underlyings = setting("UNDERLYINGS", defaults.underlyings),
-             .instruments = setting("INSTRUMENTS", defaults.instruments),
+    const std::uint32_t underlyings = setting("UNDERLYINGS", defaults.underlyings);
+    const std::uint32_t instruments = setting("INSTRUMENTS", defaults.instruments);
+    // A future on each underlying, if there is room.
+    const std::uint32_t futures = std::min(underlyings, instruments - std::min(underlyings, instruments));
+    return { .underlyings = underlyings,
+             .instruments = instruments,
              .accounts = setting("ACCOUNTS", defaults.accounts),
              .positionsPerAccount = setting("POSITIONS", defaults.positionsPerAccount),
-             .scenarios = setting("SCENARIOS", defaults.scenarios) };
+             .scenarios = setting("SCENARIOS", defaults.scenarios),
+             .futures = setting("FUTURES", futures) };
 }
 
 class Feed final : public seqeron::app::SnapshotListener

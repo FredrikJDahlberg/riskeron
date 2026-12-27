@@ -73,7 +73,10 @@ class ScenarioBook
      */
     void setMarket(std::uint32_t underlyingId, const UnderlyingMarket& market);
 
-    /** Prices all options that are held or have orders. */
+    /** A future's own price, if it has moved by more than the limit. That of another underlying needs a new one. */
+    void setFuturePrice(std::uint32_t instrumentId, double price);
+
+    /** Prices everything with an expiry that is held or has orders. */
     void setValuationTime(std::int64_t valuationTimeNs);
 
     /** Takes in the moves that were left out. The book is then the one that it would be without a limit. */
@@ -143,11 +146,13 @@ class ScenarioBook
     {
         std::optional<ListedInstrument> listed;
         std::map<Holder, Amounts> amounts;
-        UnitPnl unit;              // without values if it cannot be priced, or nobody has it
-        UnderlyingMarket used;     // that unit is of
-        bool isScalable = false;   // with another price it is only the scale of unit that differs
-        double largestValue = 0.0; // of unit, without its sign
-        double largest = 0.0;      // profit or loss of one in any scenario, in units
+        double futurePrice = 0.0;     // 0 if it has none
+        double usedFuturePrice = 0.0; // that unit is of
+        UnitPnl unit;                 // without values if it cannot be priced, or nobody has it
+        UnderlyingMarket used;        // that unit is of
+        bool isScalable = false;      // with another price it is only the scale of unit that differs
+        double largestValue = 0.0;    // of unit, without its sign
+        double largest = 0.0;         // profit or loss of one in any scenario, in units
     };
 
     // What one makes in each scenario, or by how much that changes. Wraps around as a sum does.
@@ -160,7 +165,7 @@ class ScenarioBook
 
     void price(Priced& instrument) const;
     [[nodiscard]] bool rescale(Priced& instrument) const;
-    [[nodiscard]] bool hasMoved(const Priced& instrument, const UnderlyingMarket& market, double limit) const;
+    [[nodiscard]] bool hasMoved(const Priced& instrument, double limit) const;
     [[nodiscard]] static bool hasOrders(const Priced& instrument);
     void reprice(Priced& instrument);
 

@@ -74,8 +74,7 @@ PnlMatrix FastCpuBackend::computePnl(const Portfolio& portfolio, const Market& m
         {
             auto terms = detail::termsOf(instrument, market[instrument.underlying]);
             detail::setBaseValue(terms);
-            priced.push_back({ terms, instrument.underlying, instrument.type != InstrumentType::Underlying, offsets[i],
-                               offsets[i + 1] });
+            priced.push_back({ terms, instrument.underlying, isOption(instrument.type), offsets[i], offsets[i + 1] });
         }
     }
 

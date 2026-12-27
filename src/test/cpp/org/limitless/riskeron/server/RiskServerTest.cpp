@@ -232,7 +232,8 @@ constexpr SyntheticSize SMALL{ .underlyings = 3,
                                .instruments = 20,
                                .accounts = 4,
                                .positionsPerAccount = 6,
-                               .scenarios = 500 };
+                               .scenarios = 500,
+                               .futures = 3 };
 constexpr std::size_t RUN_LENGTH = 7; // started, four accounts, the book, completed
 
 class RiskServerTest : public testing::Test
@@ -974,6 +975,56 @@ TEST_F(RiskServerTest, ATradeCheckMayBeOfWhatTheLastRunDidNotHave)
     // The held position is priced by the backend in single precision, the trade in double: the design's tolerance.
     const double expected = 2 * replies.at(1).after;
     EXPECT_NEAR(checkReplies(*cluster).at(3).before, expected, 1e-4 * expected);
+}
+
+TEST_F(RiskServerTest, AFutureIsCheckedAtItsOwnPrice)
+{
+    auto cluster = readyCluster();
+    cluster->heartbeat();
+    cluster->settle();
+    const auto define = [&](const std::uint32_t id, const sbe::InstrumentKind::Value kind) {
+        cluster->sequence({ 0, FEED, -1, encoded<sbe::InstrumentDefinition>([&](sbe::InstrumentDefinition& message) {
+                                message.instrumentId(id)
+                                    .underlyingId(1)
+                                    .strike(0.0)
+                                    .multiplier(2.0)
+                                    .expiryNs(std::numeric_limits<std::int64_t>::max())
+                                    .kind(kind);
+                            }) });
+    };
+    const auto priceAt = [&](const double price) {
+        cluster->sequence({ 0, FEED, -1, encoded<sbe::FuturePrice>([&](sbe::FuturePrice& message) {
+                                message.instrumentId(90).price(price);
+                            }) });
+    };
+    define(90, sbe::InstrumentKind::FUTURE);
+    define(91, sbe::InstrumentKind::UNDERLYING);
+    check(*cluster, 1, 5'000, 90, 10);
+    cluster->settle();
+    EXPECT_EQ(checkReplies(*cluster).at(1).status, sbe::CheckStatus::NO_PRICE);
+
+    // At twice the spot, one future moves as much as two stocks.
+    priceAt(2.0 * cluster->leader().state().inputs().market.at(1).spot);
+    check(*cluster, 2, 5'000, 90, 10);
+    check(*cluster, 3, 5'000, 91, 20);
+    cluster->settle();
+    auto replies = checkReplies(*cluster);
+    ASSERT_EQ(replies.at(2).status, sbe::CheckStatus::OK);
+    EXPECT_GT(replies.at(2).after, 0.0);
+    EXPECT_DOUBLE_EQ(replies.at(2).after, replies.at(3).after);
+    EXPECT_DOUBLE_EQ(replies.at(2).delta, replies.at(3).delta);
+
+    // Held, it is in the runs.
+    fill(*cluster, 5'000, 90, 10);
+    cluster->heartbeat();
+    cluster->settle();
+    const auto* const run = cluster->leader().state().lastRun();
+    ASSERT_NE(run, nullptr);
+    ASSERT_TRUE(run->accounts.contains(5'000));
+    const auto& risk = run->accounts.at(5'000);
+    EXPECT_NEAR(risk.tail.valueAtRisk99, replies.at(2).after, 1e-4 * replies.at(2).after);
+    EXPECT_EQ(risk.exposure.value, 0.0);
+    cluster->expectEqualStates();
 }
 
 TEST_F(RiskServerTest, ATradeCheckNeedsNoPositions)

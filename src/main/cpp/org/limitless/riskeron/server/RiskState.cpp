@@ -246,6 +246,12 @@ void write(Writer& out, const RiskInputs& inputs)
         out.put(market.rate);
         out.put(market.dividendYield);
     }
+    out.putCount(inputs.futurePrices.size());
+    for (const auto& [id, price] : inputs.futurePrices)
+    {
+        out.put(id);
+        out.put(price);
+    }
     out.putCount(inputs.positions.size());
     for (const auto& [key, quantity] : inputs.positions)
     {
@@ -284,6 +290,11 @@ RiskInputs readInputs(Reader& in)
         in.get(market.dividendYield);
         inputs.market.emplace_hint(inputs.market.end(), id, market);
     }
+    for (std::size_t left = in.count(12); left > 0; --left)
+    {
+        const auto id = in.get<std::uint32_t>();
+        inputs.futurePrices.emplace_hint(inputs.futurePrices.end(), id, in.get<double>());
+    }
     for (std::size_t left = in.count(16); left > 0; --left)
     {
         const auto account = in.get<std::uint32_t>();
@@ -294,6 +305,13 @@ RiskInputs readInputs(Reader& in)
                              [&](const auto& position) { return inputs.instruments.contains(position.first.second); }))
     {
         throw std::runtime_error("bad snapshot: position");
+    }
+    if (!std::ranges::all_of(inputs.futurePrices, [&](const auto& entry) {
+            const auto found = inputs.instruments.find(entry.first);
+            return found != inputs.instruments.end() && found->second.type == InstrumentType::Future;
+        }))
+    {
+        throw std::runtime_error("bad snapshot: future price");
     }
     if (in.get<bool>())
     {
@@ -433,12 +451,24 @@ bool RiskInputs::canBeValued() const
         return false;
     }
     return std::ranges::all_of(positions, [&](const auto& position) {
-        return shocked.contains(instruments.at(position.first.second).underlyingId);
+        const std::uint32_t instrumentId = position.first.second;
+        return shocked.contains(instruments.at(instrumentId).underlyingId) && hasPrice(instrumentId);
     });
 }
 
+bool RiskInputs::hasShock(const std::uint32_t instrumentId) const
+{
+    return scenarios != nullptr &&
+           std::ranges::count(scenarios->underlyingIds, instruments.at(instrumentId).underlyingId) != 0;
+}
+
+bool RiskInputs::hasPrice(const std::uint32_t instrumentId) const
+{
+    return instruments.at(instrumentId).type != InstrumentType::Future || futurePrices.contains(instrumentId);
+}
+
 Instrument instrumentOf(const ListedInstrument& listed, const std::uint32_t underlying,
-                        const std::int64_t valuationTimeNs)
+                        const std::int64_t valuationTimeNs, const double futurePrice)
 {
     // Subtracted as doubles, because two times of the log can be further apart than an int64 holds.
     const double years = (static_cast<double>(listed.expiryNs) - static_cast<double>(valuationTimeNs)) / NANOS_PER_YEAR;
@@ -446,7 +476,16 @@ Instrument instrumentOf(const ListedInstrument& listed, const std::uint32_t unde
              .underlying = underlying,
              .strike = listed.strike,
              .expiryYears = years,
-             .multiplier = listed.multiplier };
+             .multiplier = listed.multiplier,
+             .price = futurePrice };
+}
+
+Instrument instrumentOf(const RiskInputs& inputs, const std::uint32_t instrumentId, const std::uint32_t underlying,
+                        const std::int64_t valuationTimeNs)
+{
+    const auto price = inputs.futurePrices.find(instrumentId);
+    return instrumentOf(inputs.instruments.at(instrumentId), underlying, valuationTimeNs,
+                        price != inputs.futurePrices.end() ? price->second : 0.0);
 }
 
 RiskModel modelOf(const RiskInputs& inputs, const std::int64_t valuationTimeNs)
@@ -474,9 +513,9 @@ RiskModel modelOf(const RiskInputs& inputs, const std::int64_t valuationTimeNs)
         const auto [found, isNew] = instrumentIndex.emplace(instrumentId, next);
         if (isNew)
         {
-            const auto& listed = inputs.instruments.at(instrumentId);
+            const auto underlyingId = inputs.instruments.at(instrumentId).underlyingId;
             model.portfolio.instruments.push_back(
-                instrumentOf(listed, underlyingIndex.at(listed.underlyingId), valuationTimeNs));
+                instrumentOf(inputs, instrumentId, underlyingIndex.at(underlyingId), valuationTimeNs));
         }
         model.portfolio.positions.push_back(
             { static_cast<std::uint32_t>(model.accountIds.size() - 1), found->second, quantity });
@@ -509,19 +548,20 @@ void RiskState::install(const std::int64_t seqNo, ScenarioParameters parameters)
 bool RiskState::onInstrument(const std::int64_t seqNo, const std::uint32_t instrumentId,
                              const ListedInstrument& instrument)
 {
-    const bool isOption = instrument.type == InstrumentType::Call || instrument.type == InstrumentType::Put;
-    if ((!isOption && instrument.type != InstrumentType::Underlying) || !isPositive(instrument.multiplier) ||
-        (isOption && !isPositive(instrument.strike)))
+    if (instrument.type > InstrumentType::Future || !isPositive(instrument.multiplier) ||
+        (isOption(instrument.type) && !isPositive(instrument.strike)))
     {
         return false;
     }
     auto& inputs = change(seqNo);
     const auto [entry, isNew] = inputs.instruments.try_emplace(instrumentId, instrument);
     // Nobody holds a new one yet.
-    const bool hasMoved = !isNew && entry->second.underlyingId != instrument.underlyingId;
+    const bool isAnother =
+        !isNew && (entry->second.underlyingId != instrument.underlyingId || entry->second.type != instrument.type);
     entry->second = instrument;
-    if (hasMoved)
+    if (isAnother)
     {
+        inputs.futurePrices.erase(instrumentId); // it was of what it is no longer
         m_canBeValued = inputs.canBeValued();
     }
     return true;
@@ -536,6 +576,22 @@ bool RiskState::onMarket(const std::int64_t seqNo, const std::uint32_t underlyin
     }
     auto& inputs = change(seqNo);
     const bool isNew = inputs.market.insert_or_assign(underlyingId, market).second;
+    if (isNew && !m_canBeValued)
+    {
+        m_canBeValued = inputs.canBeValued();
+    }
+    return true;
+}
+
+bool RiskState::onFuturePrice(const std::int64_t seqNo, const std::uint32_t instrumentId, const double price)
+{
+    const auto listed = m_inputs->instruments.find(instrumentId);
+    if (listed == m_inputs->instruments.end() || listed->second.type != InstrumentType::Future || !isPositive(price))
+    {
+        return false;
+    }
+    auto& inputs = change(seqNo);
+    const bool isNew = inputs.futurePrices.insert_or_assign(instrumentId, price).second;
     if (isNew && !m_canBeValued)
     {
         m_canBeValued = inputs.canBeValued();
@@ -562,8 +618,7 @@ bool RiskState::onFill(const std::int64_t seqNo, const std::uint32_t accountId, 
     // One more position cannot make up for what others lack.
     if (isNew && m_canBeValued)
     {
-        const auto underlyingId = inputs.instruments.at(instrumentId).underlyingId;
-        m_canBeValued = std::ranges::count(inputs.scenarios->underlyingIds, underlyingId) != 0;
+        m_canBeValued = inputs.canBeValued(instrumentId);
     }
     if (orderId)
     {

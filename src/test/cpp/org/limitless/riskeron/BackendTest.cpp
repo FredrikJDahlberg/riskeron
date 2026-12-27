@@ -107,7 +107,7 @@ TEST_P(SinglePrecisionBackend, MatchesTheReferenceOnSyntheticPortfolios)
 // the figures have to add up to its shortfall.
 TEST_P(SinglePrecisionBackend, AttributesTheWholeShortfall)
 {
-    const auto inputs = syntheticInputs({}, 4);
+    const auto inputs = syntheticInputs({ .futures = 40 }, 4);
     const auto& portfolio = inputs.portfolio;
     const ScenarioSet scenarios(inputs.scenarios);
     const auto pnl = computePnl(*m_backend, portfolio, inputs.market, scenarios);
@@ -133,6 +133,10 @@ TEST_P(SinglePrecisionBackend, MatchesTheReferencePerScenario)
     const Market market{ { 100.0, 0.25, 0.04, 0.01 } };
     Portfolio portfolio;
     portfolio.instruments.push_back({ .type = InstrumentType::Underlying });
+    for (const double years : { -0.1, 0.0, 1.0 / 365, 1.0 })
+    {
+        portfolio.instruments.push_back({ .type = InstrumentType::Future, .expiryYears = years, .price = 103.0 });
+    }
     for (const auto type : { InstrumentType::Call, InstrumentType::Put })
     {
         for (const double strike : { 1.0, 50.0, 90.0, 100.0, 101.0, 120.0, 400.0 })
@@ -237,7 +241,7 @@ TEST_P(SinglePrecisionBackend, CanBeUsedAgainWithOtherSizes)
     for (const SyntheticSize& size :
          { SyntheticSize{ .scenarios = 3'000 },
            SyntheticSize{ .underlyings = 2, .instruments = 40, .accounts = 3, .scenarios = 700 },
-           SyntheticSize{ .instruments = 900, .accounts = 30, .scenarios = 4'000 } })
+           SyntheticSize{ .instruments = 900, .accounts = 30, .scenarios = 4'000, .futures = 30 } })
     {
         const auto inputs = syntheticInputs(size, 6);
         const ScenarioSet scenarios(inputs.scenarios);

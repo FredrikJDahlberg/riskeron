@@ -180,5 +180,16 @@ TEST_F(Replay, RejectsBadInputs)
     EXPECT_THROW(static_cast<void>(pastMoves(markets)), std::invalid_argument);
 }
 
+// Its profit does not show in its value, so without this a backtest would see none.
+TEST(Backtest, RefusesFutures)
+{
+    const Portfolio portfolio{ 1,
+                               { { .type = InstrumentType::Future, .expiryYears = 1.0, .price = 100.0 } },
+                               { { 0, 0, 1 } } };
+    const std::vector<Market> history(3, Market{ { 100.0, 0.2, 0.0, 0.0 } });
+    ReferenceBackend backend;
+    EXPECT_THROW(static_cast<void>(backtest(backend, portfolio, history, 1, pastMoves)), std::invalid_argument);
+}
+
 } // namespace
 } // namespace org::limitless::riskeron

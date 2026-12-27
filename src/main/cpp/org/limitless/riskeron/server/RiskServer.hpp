@@ -33,7 +33,8 @@ struct CheckAnswer
         Ok,
         NoResult,
         UnknownInstrument,
-        NoShock
+        NoShock,
+        NoPrice
     };
 
     Status status = Status::NoResult;
@@ -81,7 +82,7 @@ class RiskServer
 
     // Snapshots.
 
-    static constexpr std::uint32_t SNAPSHOT_FORMAT = 3;
+    static constexpr std::uint32_t SNAPSHOT_FORMAT = 4;
 
     /** Writes the record with this index. @return its length, or 0 after the last */
     std::int32_t onSnapshot(std::span<std::uint8_t> buffer, std::int32_t recordIndex);

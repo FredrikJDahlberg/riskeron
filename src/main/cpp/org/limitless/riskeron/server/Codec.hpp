@@ -9,6 +9,7 @@
 #include "org_limitless_riskeron_sbe/AccountDefinition.h"
 #include "org_limitless_riskeron_sbe/AccountStatusChange.h"
 #include "org_limitless_riskeron_sbe/Fill.h"
+#include "org_limitless_riskeron_sbe/FuturePrice.h"
 #include "org_limitless_riskeron_sbe/InstrumentDefinition.h"
 #include "org_limitless_riskeron_sbe/MarketData.h"
 #include "org_limitless_riskeron_sbe/MessageHeader.h"

@@ -9,9 +9,12 @@
 
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 
 #include "org/limitless/riskeron/BlackScholes.hpp"
+#include "org/limitless/riskeron/FastCpuBackend.hpp"
+#include "org/limitless/riskeron/PreTradeRisk.hpp"
 #include "org/limitless/riskeron/ReferenceBackend.hpp"
 #include "org/limitless/riskeron/SyntheticPortfolio.hpp"
 
@@ -241,6 +244,38 @@ TEST(RiskEngine, UsesPastReturns)
     const auto risk = computeRisk(backend, portfolio, market, ScenarioSet::fromReturns(1, 1, returns)).accounts[0].tail;
     EXPECT_NEAR(risk.valueAtRisk99, 100'000.0 * 0.0496, 1e-6);
     EXPECT_NEAR(risk.expectedShortfall975, 100'000.0 * 0.0494, 1e-6); // the mean of days 488 to 500
+}
+
+// By hand: 3 futures of 100 at 2,010 on an index at 2,000, which falls by 10 %.
+TEST(RiskEngine, AFutureMakesTheMoveOfTheUnderlyingOnItsOwnPrice)
+{
+    const Market market{ { 2'000.0, 0.2, 0.03, 0.0 } };
+    Instrument future{ .type = InstrumentType::Future, .expiryYears = 0.1, .multiplier = 100.0, .price = 2'010.0 };
+    const auto scenarios = ScenarioSet::fromReturns(1, 1, std::vector{ -0.10, 0.05 }, std::vector{ 1.0, 1.5 });
+    const std::vector<std::shared_ptr<Backend>> backends{ std::make_shared<ReferenceBackend>(),
+                                                          std::make_shared<FastCpuBackend>(1) };
+    for (const auto& backend : backends)
+    {
+        const auto pnl = computePnl(*backend, { 1, { future }, { { 0, 0, 3 } } }, market, scenarios);
+        EXPECT_NEAR(pnl.account(0)[0], -60'300.0, 0.01);
+        EXPECT_NEAR(pnl.account(0)[1], 30'150.0, 0.01);
+    }
+    const auto exposure = exposures({ 1, { future }, { { 0, 0, 3 } } }, market).front();
+    EXPECT_EQ(exposure.value, 0.0);
+    EXPECT_NEAR(exposure.delta, 603'000.0, 1e-6);
+
+    std::vector<double> added(2, 0.0);
+    addPnl(added, future, 3.0, market, scenarios);
+    EXPECT_NEAR(added[0], -60'300.0, 1e-6);
+
+    future.expiryYears = 0.0;
+    for (const auto& backend : backends)
+    {
+        const auto pnl = computePnl(*backend, { 1, { future }, { { 0, 0, 3 } } }, market, scenarios);
+        EXPECT_EQ(pnl.account(0)[0], 0.0);
+    }
+    future.price = 0.0;
+    EXPECT_THROW(validate({ 1, { future }, {} }, market), std::invalid_argument);
 }
 
 } // namespace

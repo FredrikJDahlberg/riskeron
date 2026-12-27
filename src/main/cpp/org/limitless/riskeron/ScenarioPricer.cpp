@@ -25,7 +25,7 @@ UnitPnl ScenarioPricer::price(const Instrument& instrument, const UnderlyingMark
     const std::size_t offset = instrument.underlying * m_scenarioCount;
     const float* const spotReturn = m_shocks->spotReturn.data() + offset;
     UnitPnl unit{ scaleOf(instrument, market), {} };
-    if (instrument.type == InstrumentType::Underlying)
+    if (!isOption(instrument.type))
     {
         unit.values.assign(spotReturn, spotReturn + m_scenarioCount);
         return unit;

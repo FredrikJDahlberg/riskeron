@@ -23,6 +23,8 @@ InstrumentType typeOf(const sbe::InstrumentKind::Value kind)
             return InstrumentType::Call;
         case sbe::InstrumentKind::PUT:
             return InstrumentType::Put;
+        case sbe::InstrumentKind::FUTURE:
+            return InstrumentType::Future;
         default:
             throw std::runtime_error("no instrument kind");
     }
@@ -70,6 +72,8 @@ sbe::CheckStatus::Value statusOf(const CheckAnswer::Status status)
             return sbe::CheckStatus::NO_RESULT;
         case CheckAnswer::Status::UnknownInstrument:
             return sbe::CheckStatus::UNKNOWN_INSTRUMENT;
+        case CheckAnswer::Status::NoPrice:
+            return sbe::CheckStatus::NO_PRICE;
         case CheckAnswer::Status::NoShock:
             break;
     }
@@ -194,6 +198,10 @@ bool RiskServer::apply(const LogMessage& message)
             auto body = decoder.decode<sbe::MarketData>();
             return m_state.onMarket(seqNo, body.underlyingId(),
                                     { body.spot(), body.volatility(), body.rate(), body.dividendYield() });
+        }
+        case sbe::FuturePrice::sbeTemplateId(): {
+            auto body = decoder.decode<sbe::FuturePrice>();
+            return m_state.onFuturePrice(seqNo, body.instrumentId(), body.price());
         }
         case sbe::ScenarioSet::sbeTemplateId(): {
             auto body = decoder.decode<sbe::ScenarioSet>();
@@ -528,15 +536,18 @@ std::optional<CheckAnswer> RiskServer::figuresOf(const TradeCheck& check, const 
     {
         return CheckAnswer{ .status = CheckAnswer::Status::UnknownInstrument, .impact = {}, .decision = {} };
     }
-    if (std::ranges::count(inputs.scenarios->underlyingIds, listed->second.underlyingId) == 0)
+    if (!inputs.hasShock(check.instrumentId))
     {
         return CheckAnswer{ .status = CheckAnswer::Status::NoShock, .impact = {}, .decision = {} };
     }
-    // Without a shock for what an order may trade there is no telling what it does, and no checker ever would.
-    if (!std::ranges::all_of(orders.quantities(), [&](const auto& open) {
-            const auto underlyingId = inputs.instruments.at(open.first.second).underlyingId;
-            return std::ranges::count(inputs.scenarios->underlyingIds, underlyingId) != 0;
-        }))
+    if (!inputs.hasPrice(check.instrumentId))
+    {
+        return CheckAnswer{ .status = CheckAnswer::Status::NoPrice, .impact = {}, .decision = {} };
+    }
+    // Without a shock or a price for what an order may trade there is no telling what it does, and no checker ever
+    // would.
+    if (!std::ranges::all_of(orders.quantities(),
+                             [&](const auto& open) { return inputs.canBeValued(open.first.second); }))
     {
         return CheckAnswer{ .status = CheckAnswer::Status::NoResult, .impact = {}, .decision = {} };
     }

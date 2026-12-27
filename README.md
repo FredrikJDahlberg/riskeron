@@ -4,8 +4,8 @@
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-green)](LICENSE)
 
-Portfolio risk for stocks and European options: every position is revalued under thousands of market scenarios, and each account
-gets its 99 % value at risk, 97.5 % expected shortfall and Greeks. For equity books there are also historical
+Portfolio risk for stocks, futures and European options: every position is revalued under thousands of market scenarios,
+and each account gets its 99 % value at risk, 97.5 % expected shortfall and Greeks. For equity books there are also historical
 scenarios, stress tests, sector and factor exposures, and a pre-trade check. C++20, for Linux and macOS.
 
 It runs on the CPU, or on the GPU of a Mac through Metal. A CUDA backend is planned and not here yet.
@@ -110,6 +110,19 @@ with: make a new one when they have moved. With 10,000 scenarios a check takes a
 an option, on one core of an Apple M1 Pro. The [risk server](#risk-server) answers such checks too; it does not offer
 the other functions of this section yet.
 
+### Futures
+
+A future on a stock or an index has a price of its own, a multiplier and an expiry:
+
+```cpp
+const Instrument future{ .type = InstrumentType::Future, .underlying = 0, .expiryYears = 0.1, .multiplier = 100.0,
+                         .price = 2'010.0 };
+```
+
+It is worth nothing, because its gains are paid out every day, but it has risk and delta: its price moves by the same
+share as the underlying's. After its expiry it has neither. The backtest refuses futures, because its history has only
+the prices of underlyings.
+
 ## What it computes
 
 - **Pricing:** Black-Scholes with a continuous dividend yield and one volatility per underlying (no smile).
@@ -159,8 +172,9 @@ The fast backend uses 8 floats at a time when built for AVX2, with `-DRISKERON_A
 
 `risk_server` runs beside every member of a seqeron 0.20.0 cluster. Each replica follows the log; the leader's computes.
 
-- **Inputs** are messages of [sbe-risk.xml](src/main/sbe/sbe-risk.xml): instruments, market data, a scenario set and
-  fills.
+- **Inputs** are messages of [sbe-risk.xml](src/main/sbe/sbe-risk.xml): instruments, market data, prices of
+  futures, a scenario set and fills. While a future that has had no `FuturePrice` is held, there are no figures, as with
+  an underlying that has had no market data. A check of one that is not held is rejected with `NO_PRICE`.
 - **Runs:** when inputs have changed and the interval that the scenario set names has passed, every replica notes a
   *cut*: the inputs so far and the cluster's time. The leader computes the newest cut on a thread of its own and
   publishes the run.

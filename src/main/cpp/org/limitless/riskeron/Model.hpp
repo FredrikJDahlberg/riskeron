@@ -9,10 +9,20 @@ enum class InstrumentType : std::uint8_t
 {
     Underlying,
     Call,
-    Put
+    Put,
+    Future
 };
 
-/** A European option, or the underlying itself (which ignores strike and expiry). */
+[[nodiscard]] constexpr bool isOption(const InstrumentType type)
+{
+    return type == InstrumentType::Call || type == InstrumentType::Put;
+}
+
+/**
+ * A European option, the underlying itself (which ignores strike and expiry), or a future on it (which ignores the
+ * strike). A future is worth nothing, as its gains are paid out every day. Its price moves by the same share as the
+ * underlying's, until it expires.
+ */
 struct Instrument
 {
     InstrumentType type = InstrumentType::Underlying;
@@ -20,6 +30,7 @@ struct Instrument
     double strike = 0.0;
     double expiryYears = 0.0; // from the valuation time; 0 or less is expired, worth its intrinsic value
     double multiplier = 1.0;
+    double price = 0.0; // of a future: its own, which is not quite the spot; others ignore it
 };
 
 /** The base market of one underlying. Rates and yields are continuously compounded, per year. */

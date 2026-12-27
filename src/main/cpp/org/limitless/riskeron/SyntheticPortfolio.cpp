@@ -45,9 +45,10 @@ class Uniform
 
 SyntheticInputs syntheticInputs(const SyntheticSize& size, const std::uint64_t seed)
 {
-    if (size.underlyings == 0 || size.instruments < size.underlyings)
+    if (size.underlyings == 0 || size.instruments < size.underlyings ||
+        size.instruments - size.underlyings < size.futures)
     {
-        throw std::invalid_argument("needs an underlying, and at least as many instruments as underlyings");
+        throw std::invalid_argument("needs an underlying, and at least as many instruments as underlyings and futures");
     }
     Uniform uniform(seed);
     SyntheticInputs inputs;
@@ -64,7 +65,7 @@ SyntheticInputs syntheticInputs(const SyntheticSize& size, const std::uint64_t s
     }
 
     constexpr double EXPIRIES[] = { 1.0 / 365, 7.0 / 365, 30.0 / 365, 91.0 / 365, 182.0 / 365, 1.0, 2.0 };
-    while (inputs.portfolio.instruments.size() < size.instruments)
+    while (inputs.portfolio.instruments.size() < size.instruments - size.futures)
     {
         const std::uint32_t underlying = uniform.below(size.underlyings);
         const auto& market = inputs.market[underlying];
@@ -78,6 +79,19 @@ SyntheticInputs syntheticInputs(const SyntheticSize& size, const std::uint64_t s
               .strike = std::max(0.01, std::round(100.0 * strike) / 100.0),
               .expiryYears = expiry,
               .multiplier = 100.0 });
+    }
+
+    for (std::uint32_t i = 0; i < size.futures; ++i)
+    {
+        const std::uint32_t underlying = i % size.underlyings;
+        const auto& market = inputs.market[underlying];
+        const double expiry = EXPIRIES[2 + i / size.underlyings % 3];
+        const double price = market.spot * std::exp((market.rate - market.dividendYield) * expiry);
+        inputs.portfolio.instruments.push_back({ .type = InstrumentType::Future,
+                                                 .underlying = underlying,
+                                                 .expiryYears = expiry,
+                                                 .multiplier = 100.0,
+                                                 .price = std::round(100.0 * price) / 100.0 });
     }
 
     inputs.portfolio.accountCount = size.accounts;
