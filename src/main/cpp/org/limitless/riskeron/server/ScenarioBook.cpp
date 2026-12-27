@@ -16,6 +16,21 @@ namespace {
 // this size, by about 500 each time.
 constexpr double LARGEST_SUM = 4.6e18;
 
+Exposure exposureOf(Instrument instrument, const UnderlyingMarket& market)
+{
+    instrument.underlying = 0;
+    return exposures({ 1, { instrument }, { { 0, 0, 1 } } }, { market }).front();
+}
+
+void addTimes(Exposure& sum, const Exposure& one, const double quantity)
+{
+    sum.value += quantity * one.value;
+    sum.delta += quantity * one.delta;
+    sum.gamma += quantity * one.gamma;
+    sum.vega += quantity * one.vega;
+    sum.theta += quantity * one.theta;
+}
+
 void addTimes(std::vector<std::uint64_t>& sum, const std::vector<std::uint64_t>& values, const std::uint64_t quantity)
 {
     if (quantity == 0)
@@ -623,11 +638,9 @@ std::optional<CheckedTrade> ScenarioBook::check(const std::uint32_t accountId, c
     {
         return std::nullopt;
     }
-    const Portfolio trade{ 1,
-                           { instrumentOf(*traded.listed, 0, m_valuationTimeNs, traded.futurePrice) },
-                           { { 0, 0, quantity } } };
-    const Market market{ m_market.at(traded.listed->underlyingId) };
-    CheckedTrade checked{ { *before, *after, exposures(trade, market).front() }, {} };
+    Exposure trade;
+    addTimes(trade, traded.unit.exposure, static_cast<double>(quantity));
+    CheckedTrade checked{ { *before, *after, trade }, {} };
     if (!m_accounts.isDefined(accountId))
     {
         return checked; // it is under no limit, because it may not trade
@@ -697,6 +710,37 @@ void ScenarioBook::follow(const RiskInputs& inputs, const Accounts& accounts, co
     {
         setOpenOrders(key.first, key.second, quantity);
     }
+}
+
+std::optional<AccountRisk> ScenarioBook::riskOf(const Holder& holder)
+{
+    const auto tail = tailOf(holder);
+    if (!tail)
+    {
+        return std::nullopt;
+    }
+    AccountRisk risk{ *tail, {} };
+    const auto addFrom = [&](const Priced& instrument) {
+        if (const auto found = instrument.amounts->find(holder); found != instrument.amounts->end())
+        {
+            addTimes(risk.exposure, instrument.unit.exposure, static_cast<double>(found->second.held));
+        }
+    };
+    if (holder.kind != Holder::Kind::Account)
+    {
+        for (const auto& [id, instrument] : m_instruments)
+        {
+            addFrom(instrument);
+        }
+    }
+    else if (const auto instruments = m_instrumentsOf.find(holder.accountId); instruments != m_instrumentsOf.end())
+    {
+        for (const std::uint32_t id : instruments->second)
+        {
+            addFrom(m_instruments.at(id));
+        }
+    }
+    return risk;
 }
 
 std::vector<Holder> ScenarioBook::holders() const
@@ -880,6 +924,7 @@ std::optional<ScenarioBook::Unit> ScenarioBook::rescaled(const Unit& unit, const
     now.scale = scale;
     now.market = market;
     now.futurePrice = instrument.price;
+    now.exposure = exposureOf(instrument, market);
     now.largest = scale / UNIT * unit.largestValue + 1.0; // for the rounding
     return now;
 }
@@ -905,7 +950,8 @@ ScenarioBook::Unit ScenarioBook::unitOf(const ScenarioPricer& pricer, const Inst
              instrument.price,
              !isOption(instrument.type),
              largestValue,
-             pnl.scale / UNIT * largestValue + 1.0 }; // for the rounding
+             pnl.scale / UNIT * largestValue + 1.0, // for the rounding
+             exposureOf(instrument, market) };
 }
 
 void ScenarioBook::shift(std::map<Holder, Sums>& sums, Units& units, const std::size_t scenarioCount, const Unit& from,

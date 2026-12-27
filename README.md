@@ -170,7 +170,8 @@ The fast backend uses 8 floats at a time when built for AVX2, with `-DRISKERON_A
 
 ## Risk server
 
-`risk_server` runs beside every member of a seqeron 0.20.0 cluster. Each replica follows the log; the leader's computes.
+`risk_server` runs beside every member of a seqeron 0.20.0 cluster. Each replica follows the log; the leader's
+computes runs and answers.
 
 - **Inputs** are messages of [sbe-risk.xml](src/main/sbe/sbe-risk.xml): instruments, market data, prices of
   futures, a scenario set and fills. While a future that has had no `FuturePrice` is held, there are no runs, as with
@@ -178,15 +179,18 @@ The fast backend uses 8 floats at a time when built for AVX2, with `-DRISKERON_A
 - **Runs:** when inputs have changed and the interval that the scenario set names has passed, every replica notes a
   *cut*: the inputs so far and the cluster's time. The leader computes the newest cut on a thread of its own and
   publishes the run.
-- **Queries** for an account or the book are answered from the last run completed before the query.
-- **Trade checks** ask what a trade would do to an account's value at risk and expected shortfall. The leader answers
-  with every fill and definition sequenced before the check, and with the prices up to the message that the reply names,
-  usually those of a millisecond ago. Moves of less than 0.05 % are left out until they add up to that. Options are
-  valued at a time that the reply names, about 10 s old at most. The instrument need not be held. If something held
-  cannot be valued, only checks that depend on it lack figures. After a change of leader or of the scenario set, checks
-  wait until the leader has made its figures. The reply gives the figures and a *decision* by the account's [limits and
-  status](#accounts-and-limits); stopping the order is up to whoever asked. A check can also [open an
-  order](#open-orders), which later checks then count.
+- **Live figures:** beside the runs, every replica keeps the figures of all accounts up to date with each message, so
+  that a new leader has them at once. Moves of a price of less than 0.05 % are left out until they add up to that, and
+  options are valued at a time about 10 s old at most. They are not replicated, and each reply names its time and up to
+  which message it has every price.
+- **Queries** for an account or the book are answered from the live figures. If those lack something, such as the price
+  of a future that the account holds, the answer is of the last run completed before the query, which its `cut` tells.
+- **Trade checks** ask what a trade would do to an account's value at risk and expected shortfall. They are answered
+  from the live figures too, with every fill and definition sequenced before the check, and with prices that are usually
+  a millisecond old at most. The instrument need not be held. If something held cannot be valued, only checks that
+  depend on it lack figures. After a change of the scenario set, checks wait until the leader has made its figures. The
+  reply gives the figures and a *decision* by the account's [limits and status](#accounts-and-limits); stopping the
+  order is up to whoever asked. A check can also [open an order](#open-orders), which later checks then count.
 - **Failover:** a run counts once all of it is on the log, and then for every replica. A new leader computes the newest
   cut again if its run is missing, and answers the queries and trade checks that lack a reply. The leaders may have different backends.
 - **Without a working GPU** the server uses the CPU, and the run says so.
@@ -219,6 +223,9 @@ In the server, without the way through the log, with 10,000 scenarios, 50 accoun
 | A check that opens an order | 109 | 164 | 166 | 113 | 179 | 181 |
 | The first check after a run | 81 | 128 | 130 | 90 | 184 | 189 |
 
+Without open orders, a query of an account takes 38/64/122 (p50/p99/p99.9) and one of the book 44/70/96. The first check
+that a new leader answers takes 60/91/102.
+
 The figures are kept up to date as the log comes in. New prices are worked out by half of the processor's threads,
 several underlyings at a time and the options of one shared out. A check does not wait for that: it uses the prices that
 are ready, and `cut` in its reply says up to which message all are in. If an underlying gets several prices meanwhile,
@@ -238,8 +245,8 @@ Other work on the log's thread:
 | Taking over a run | 31 | 860 | 870 | 30 | 1,278 | 1,281 |
 
 The first price of an underlying that is held already, and those of futures, are taken in at once. Every 10 s or so the
-worker makes the figures anew at the present time, which delays that run by about 0.1 s. Trades are priced in single
-precision, as `FastCpuBackend` does, whichever backend the leader has.
+worker makes the figures anew at the present time, which delays a run that comes meanwhile by about 0.1 s. Trades are
+priced in single precision, as `FastCpuBackend` does, whichever backend the leader has.
 
 ### Open orders
 

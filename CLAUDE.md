@@ -36,8 +36,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - The leader sends only what follows from `RiskState`, and forgets what it sent in `onLeadershipChanged`, because seqeron
   resends nothing for an application (its rule A-10).
 - The state holds a trade check only until its reply is sequenced; the answer is the leader's, from its `ScenarioBook`.
-  That one lives for a term at most: without one the leader has a cut computed for the checks alone
-  (`Cut::isForChecks`), never published, and only while no cut waits for its run.
+  Queries are answered from it too; what the state notes with a query is of the last run, for want of better.
+- Every replica keeps a `ScenarioBook`, once it has caught up, and it stays when the lead changes. Without one a cut is
+  computed for it alone (`Cut::isForChecks`), never published; a leader does so only while no cut waits for its run.
+  Nothing of it may get into `RiskState`: each replica's is of another time.
 - `Accounts` (limits, parents, statuses) is part of `RiskState` but not of `RiskInputs`: it changes no figure, so it makes
   no cut due. A trade check is decided by what it says when the leader replies.
 - `OpenOrders` is part of `RiskState` too, and not of `RiskInputs`. An order is opened by the sequenced reply that accepts
@@ -47,10 +49,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - `RiskState::canBeValued()` is a kept answer, so that a price does not have every position looked through. It is not in
   the snapshot. Whatever changes `RiskInputs` in a way that can affect it has to update it;
   `KnowsWhetherItsInputsCanBeValued` compares it with a fresh one.
-- `ScenarioBook` holds what trade checks are answered from (see [docs/live-results.md](docs/live-results.md)). Its sums
-  are whole numbers and have to stay exact: `EqualsABookMadeAnewAfterAnyChanges` compares them to the last digit. It
-  prices each instrument once and scales that for every quantity; do not price a quantity directly anywhere.
-- The leader's book has to be told of everything on the log that it depends on (`RiskServer::updateBook`), at once and
+- `ScenarioBook` holds what queries and trade checks are answered from (see
+  [docs/live-results.md](docs/live-results.md)). Its sums are whole numbers and have to stay exact:
+  `EqualsABookMadeAnewAfterAnyChanges` compares them to the last digit. It prices each instrument once and scales that
+  for every quantity; do not price a quantity directly anywhere.
+- The book has to be told of everything on the log that it depends on (`RiskServer::updateBook`), at once and
   after the state has it. `ChecksKeepUpWithEverythingOnTheLog` compares its answers with those of a book made of the
   state; add new messages there. If a change throws, the book is given up, never left behind.
 - New prices of underlyings are worked out on an `Executor` (`ScenarioBook::Repricing`). Its threads read only units,
@@ -58,7 +61,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   otherwise has to call `withdraw` first. `takeIn` corrects for what changed meanwhile;
   `EqualsABookMadeAnewAfterAnyChanges` tries it in any order. Run these tests with `-fsanitize=thread` after a change.
 - The worker makes a book from a cut and a copy of the accounts and orders, which takes several times as long as a run.
-  So only a run that finds none, or one of 10 s or more, brings a new one (`needsBook`). `RiskServer::adopt` has it
+  So a new one is made only if there is none, or one of 10 s or more (`needsBook`). `RiskServer::adopt` has it
   follow whatever was sequenced since; `WhatChangesWhileTheWorkerComputesCounts` checks it. What an account holds itself
   and what it holds with those below it are two sums (`Holder::Kind`).
 - A future's price is in `RiskInputs::futurePrices` and not in `ListedInstrument`, or every price would count as a
@@ -67,6 +70,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   may still read a cut's inputs when its run is complete.
 - The log has messages of earlier versions. When a message gets a new field, give `Decoder::requiredBlockLength` its
   length from before, or old ones are skipped.
+- Runs are full computations on purpose, not made of the book: see "Runs" in `docs/live-results.md`.
 - After changing `sbe-risk.xml` run `tools/generate_codecs.sh` and commit the codecs. Do not name a field `offset`, which
   every generated codec has already.
 - After changing the server run `src/test/scripts/cluster_test.py` too (under a minute). The seqeron jar must be of the

@@ -56,7 +56,7 @@ class LogPublisher
 
 /**
  * One replica of the risk server, without its connection to the cluster. Every replica applies the log to a RiskState.
- * The leader's also has the newest cut computed, publishes the run, and answers queries.
+ * The leader's also has the newest cut computed, publishes the run, and answers queries and trade checks.
  *
  * What the leader has sent is remembered only here, and forgotten when it loses the lead: the next leader sends
  * whatever the log then lacks. Single-threaded, but for the threads of the worker
@@ -79,7 +79,14 @@ class RiskServer
 
     void onLeadershipChanged(bool leading);
 
-    /** Does what the leader has to do. @return how much was done, 0 for nothing */
+    /** The log has been read up to where it was at the start. Only then is it worth keeping the live figures. */
+    void onCaughtUp();
+
+    /**
+     * Does what the leader has to do, and what every replica does to be ready to lead.
+     *
+     * @return how much was done, 0 for nothing
+     */
     int doWork();
 
     // Snapshots.
@@ -113,9 +120,13 @@ class RiskServer
 
     void forgetBookOfOtherScenarios();
     [[nodiscard]] bool needsBook() const;
+    int keepBook();
     void askForBook();
     void adopt(RunOutput& output);
     int answerCheck();
+    int answerQuery();
+    // Up to which message the book has every price.
+    [[nodiscard]] std::int64_t cutOfBook() const;
 
     // Nothing while it has to wait for a book, which it asks for if none is on its way.
     std::optional<CheckAnswer> answerTo(const TradeCheck& check);
@@ -141,6 +152,18 @@ class RiskServer
     std::uint64_t m_skipped = 0;
     std::int64_t m_clusterTimeNs = 0; // 0 until the first heartbeat, also after a restore
 
+    // Every replica keeps the live figures, so that a new leader has them at once. They are not replicated: each has
+    // its own, by its own time.
+    // Null, or of the present scenarios and up to date with the state but for its time and prices being worked out. The
+    // worker makes it, and it follows the log from there.
+    std::unique_ptr<ScenarioBook> m_book;
+    std::shared_ptr<const ScenarioParameters> m_bookScenarios;
+    bool m_isBookDue = false;      // one was asked for, for checks alone
+    bool m_bookFailed = false;     // and could not be made
+    std::int64_t m_nextBookNs = 0; // after a failure not before this, unless a check needs one
+    bool m_isCaughtUp = false;
+    std::shared_ptr<const Accounts> m_accountsNow; // a copy for the worker; null once an account is defined
+
     // The leader's.
     bool m_leading = false;
     std::uint64_t m_term = 0;                // counts changes of the lead, to tell what was computed before one
@@ -152,13 +175,6 @@ class RiskServer
     std::int64_t m_repliedCheck = NOTHING; // newest trade check answered in this term
     std::set<std::int64_t> m_accepted;     // checks for orders accepted in this term, until they have their replies
     OpenOrders m_acceptedOrders;           // of those
-    // Null, or of the present scenarios and up to date with the state but for its time and prices being worked out. The
-    // worker makes it, and it follows the log from there.
-    std::unique_ptr<ScenarioBook> m_book;
-    std::shared_ptr<const ScenarioParameters> m_bookScenarios;
-    bool m_isBookDue = false;                      // one was asked for, for checks alone
-    bool m_bookFailed = false;                     // and could not be made
-    std::shared_ptr<const Accounts> m_accountsNow; // a copy for the worker; null once an account is defined
 
     std::vector<std::uint8_t> m_snapshot; // being written or restored
 };

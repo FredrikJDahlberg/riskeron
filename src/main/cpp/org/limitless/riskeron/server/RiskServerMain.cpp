@@ -104,6 +104,7 @@ class Replica final
 
     void onCaughtUp(const std::int64_t clusterSeqNo)
     {
+        m_server.onCaughtUp();
         std::printf("# caught up at %lld, %llu messages skipped\n", static_cast<long long>(clusterSeqNo),
                     static_cast<unsigned long long>(m_server.skipped()));
     }

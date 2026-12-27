@@ -167,6 +167,13 @@ class ScenarioBook
     /** The risk of what it holds. */
     [[nodiscard]] std::optional<TailRisk> tailOf(const Holder& holder);
 
+    /**
+     * The same, with its value and Greeks, as a run has them. They are of the prices that the tail is of.
+     *
+     * @param holder an account or the book
+     */
+    [[nodiscard]] std::optional<AccountRisk> riskOf(const Holder& holder);
+
     /** Those that hold something or have orders. */
     [[nodiscard]] std::vector<Holder> holders() const;
 
@@ -224,6 +231,7 @@ class ScenarioBook
         bool isScalable = false;   // with another price it is only the scale that differs
         double largestValue = 0.0; // without its sign
         double largest = 0.0;      // profit or loss in any scenario, in units
+        Exposure exposure;
     };
 
     using AmountsOf = std::map<Holder, Amounts>;

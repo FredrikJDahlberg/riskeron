@@ -25,9 +25,9 @@ can use prices of a moment ago.
 - **Options also age,** so they are repriced now and then without a new price.
 - **The last price stays good** however old it is. Whether silence is normal follows from the market being open or closed,
   and from the feed being connected, not from the age of a price.
-- **A run** is then the kept results at a point of the log, once the prices up to there are taken in and all options are
-  valued at one time. The full computation remains, to check against.
-- **It is not in the cluster's snapshot.** It follows from what is. Followers can keep their own, so that a new leader has
+- **A run** stays a full computation. It has to value all options at one time, for which the kept results are no help:
+  see [below](#runs).
+- **It is not in the cluster's snapshot.** It follows from what is. Followers keep their own, so that a new leader has
   one at once.
 
 ## Steps
@@ -41,7 +41,21 @@ can use prices of a moment ago.
 4. Pricing on worker threads, with many options of one underlying shared out. They work out by how much each account's
    sums change, so that the log's thread only adds that, however many options there are. Fills and orders that come
    meanwhile count at the old prices, and are corrected for when the new ones are taken in. **Built.**
-5. Runs and queries read it. Then followers keep one.
+5. Queries read it, and followers keep one. **Built.** Runs do not: see [below](#runs).
+
+## Runs
+
+The plan was to make runs of the kept results too. Measured, that is slower, because every option has to be priced at
+the run's time and then added up in whole numbers for everyone who has it. p50 in milliseconds, with 10,000 scenarios:
+
+| | 1,000 instruments | 5,000 on one underlying |
+|---|---|---|
+| Full computation, Metal | 8.4 | 8.9 |
+| Full computation, CPU with all cores | 12.3 | 26.6 |
+| Kept results at a new time, one thread | 63.3 | 263.1 |
+| The same shared by five threads, at best | 13 | 53 |
+
+And a run that is computed on its own is something to check the kept results against.
 
 ## Measured
 

@@ -373,8 +373,9 @@ void RiskServer::updateBook(Change&& change)
     }
     catch (const std::exception& error)
     {
-        std::fprintf(stderr, "# the figures for trade checks are made anew: %s\n", error.what());
+        std::fprintf(stderr, "# the live figures are made anew: %s\n", error.what());
         m_book.reset();
+        m_nextBookNs = m_clusterTimeNs + BOOK_AGE_NS;
     }
 }
 
@@ -451,57 +452,79 @@ void RiskServer::onTime(const std::int64_t clusterTimeNs)
 
 void RiskServer::onLeadershipChanged(const bool leading)
 {
+    // What the last leader had accepted without its reply on the log is for the next one to decide anew.
+    const auto forgotten = acceptedOrders().orders();
+    m_accepted.clear();
+    for (const auto& [id, order] : forgotten)
+    {
+        updateBookOrders(order.accountId, order.instrumentId);
+    }
     m_leading = leading;
     ++m_term;
     m_submittedCut = NOTHING;
     m_repliedQuery = NOTHING;
     m_repliedCheck = NOTHING;
-    m_accepted.clear();
-    m_book.reset();
-    m_isBookDue = false;
     m_bookFailed = false;
     m_outbox.clear();
     m_sent = 0;
 }
 
-int RiskServer::doWork()
+void RiskServer::onCaughtUp()
 {
-    if (!m_leading)
+    m_isCaughtUp = true;
+}
+
+int RiskServer::keepBook()
+{
+    // A leader's cut comes first: the worker keeps only the newest result, and the run must not be lost.
+    const bool isWorkerFree = !m_leading || m_state.pendingCut() == nullptr;
+    if (!(m_isCaughtUp || m_leading) || !isWorkerFree || m_isBookDue || !needsBook() ||
+        m_state.inputs().scenarios == nullptr || m_clusterTimeNs == 0 || m_clusterTimeNs < m_nextBookNs)
     {
         return 0;
     }
+    askForBook(); // if there is an old one, it serves until then
+    return 1;
+}
+
+int RiskServer::doWork()
+{
     int work = 0;
-    if (const Cut* const cut = m_state.pendingCut(); cut != nullptr && cut->seqNo > m_submittedCut)
+    if (const Cut* const cut = m_state.pendingCut(); m_leading && cut != nullptr && cut->seqNo > m_submittedCut)
     {
         m_worker.submit(*cut, needsBook() ? contextOfChecks() : CheckContext{}, m_term);
         m_submittedCut = cut->seqNo;
         ++work;
     }
-    else if (cut == nullptr && m_book != nullptr && !m_isBookDue && needsBook())
-    {
-        askForBook(); // checks go on with the present one until it is there
-        ++work;
-    }
+    work += keepBook();
 
     if (m_sent == m_outbox.size())
     {
         m_outbox.clear();
         m_sent = 0;
-        if (auto output = m_worker.poll(); output && output->term == m_term)
+        if (auto output = m_worker.poll())
         {
-            // A later cut takes the place of one for checks, and brings the book in its stead.
-            m_isBookDue = false;
+            const bool hasFailed = !output->failure.empty();
+            if (output->book != nullptr || output->isForChecks || hasFailed)
+            {
+                // A later cut takes the place of one for checks, and brings the book in its stead.
+                m_isBookDue = false;
+            }
             if (output->book != nullptr)
             {
-                adopt(*output);
+                adopt(*output); // whoever led when it was asked for
             }
             if (!output->isForChecks)
             {
-                encode(*output);
+                if (output->term == m_term)
+                {
+                    encode(*output);
+                }
             }
-            else if (!output->failure.empty())
+            else if (hasFailed)
             {
                 m_bookFailed = true;
+                m_nextBookNs = m_clusterTimeNs + BOOK_AGE_NS;
             }
             ++work;
         }
@@ -511,32 +534,63 @@ int RiskServer::doWork()
         ++m_sent;
         ++work;
     }
-
-    const auto& queries = m_state.openQueries();
-    for (auto next = queries.upper_bound(m_repliedQuery); next != queries.end(); ++next)
+    if (m_leading)
     {
-        const auto& [seqNo, query] = *next;
-        const auto message = encoded<sbe::RiskQueryReply>([&](sbe::RiskQueryReply& reply) {
-            reply.querySeqNo(seqNo)
-                .correlationId(query.correlationId)
-                .cut(query.cut)
-                .valuationTimeNs(query.valuationTimeNs)
-                .accountId(query.subject.accountId)
-                .scope(scopeOf(query.subject))
-                .status(statusOf(query.status));
-            putRisk(reply, query.risk);
-        });
-        if (!m_publisher.reply(query.requester, message))
-        {
-            break;
-        }
-        m_repliedQuery = seqNo;
-        ++work;
+        work += answerCheck() + answerQuery();
     }
-    work += answerCheck();
     // Prices come after the check, which need not wait for them, and one underlying at a time, for the sake of the log.
     updateBook([&](ScenarioBook& book) { work += book.takeIn() ? 1 : 0; });
     return work;
+}
+
+std::int64_t RiskServer::cutOfBook() const
+{
+    const std::int64_t last = m_state.lastInputSeqNo();
+    return std::min(last, m_book->oldestDue().value_or(last + 1) - 1);
+}
+
+// From the live figures. Without them, or if they lack something, from the last run, as the state has noted it.
+int RiskServer::answerQuery()
+{
+    const auto next = m_state.openQueries().upper_bound(m_repliedQuery);
+    if (next == m_state.openQueries().end())
+    {
+        return 0;
+    }
+    const std::int64_t seqNo = next->first;
+    AnsweredQuery query = next->second;
+    const auto& subject = query.subject;
+    const auto& positions = m_state.inputs().positions;
+    const auto first = subject.isBook ? positions.begin() : positions.lower_bound({ subject.accountId, 0 });
+    if (first != positions.end() && (subject.isBook || first->first.first == subject.accountId))
+    {
+        updateBook([&](ScenarioBook& book) {
+            const Holder holder = subject.isBook ? Holder{} : Holder{ Holder::Kind::Account, subject.accountId };
+            if (const auto risk = book.riskOf(holder))
+            {
+                query.status = AnsweredQuery::Status::Ok;
+                query.cut = cutOfBook();
+                query.valuationTimeNs = book.valuationTimeNs();
+                query.risk = *risk;
+            }
+        });
+    }
+    const auto message = encoded<sbe::RiskQueryReply>([&](sbe::RiskQueryReply& reply) {
+        reply.querySeqNo(seqNo)
+            .correlationId(query.correlationId)
+            .cut(query.cut)
+            .valuationTimeNs(query.valuationTimeNs)
+            .accountId(subject.accountId)
+            .scope(scopeOf(subject))
+            .status(statusOf(query.status));
+        putRisk(reply, query.risk);
+    });
+    if (!m_publisher.reply(query.requester, message))
+    {
+        return 0;
+    }
+    m_repliedQuery = seqNo;
+    return 1;
 }
 
 // One at a time: pricing an option in many scenarios takes a while, and the log has to be served.
@@ -655,9 +709,7 @@ std::optional<CheckAnswer> RiskServer::figuresOf(const TradeCheck& check)
             {
                 return without(CheckAnswer::Status::NoResult);
             }
-            const std::int64_t last = m_state.lastInputSeqNo();
-            const std::int64_t cut = std::min(last, m_book->oldestDue().value_or(last + 1) - 1);
-            return CheckAnswer{ CheckAnswer::Status::Ok, cut, m_book->valuationTimeNs(), checked->impact,
+            return CheckAnswer{ CheckAnswer::Status::Ok, cutOfBook(), m_book->valuationTimeNs(), checked->impact,
                                 decisionOf(check.accountId, checked->levels) };
         }
         catch (const std::exception& error)
@@ -765,6 +817,7 @@ void RiskServer::onRestore(const std::span<const std::uint8_t> record, const std
     {
         m_snapshot.clear();
         m_state = RiskState();
+        m_book.reset();
     }
     m_snapshot.insert(m_snapshot.end(), record.begin(), record.end());
     std::uint64_t length = 0;

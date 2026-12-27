@@ -183,6 +183,29 @@ class FakeCluster
         }
     }
 
+    // From now on every replica keeps the live figures.
+    void catchUp()
+    {
+        for (const auto& replica : replicas)
+        {
+            replica->server.onCaughtUp();
+        }
+    }
+
+    // Lets the others get ready to lead.
+    void letFollowersWork()
+    {
+        for (std::size_t i = 0; i < replicas.size(); ++i)
+        {
+            for (int round = 0; i != m_leader && round < 10; ++round)
+            {
+                replicas[i]->server.doWork();
+                replicas[i]->worker.compute();
+                replicas[i]->pricing.finish();
+            }
+        }
+    }
+
     // Has the leader take in every price that there is.
     void takeInPrices()
     {
@@ -261,11 +284,47 @@ class RiskServerTest : public testing::Test
         }
     }
 
-    static void query(FakeCluster& cluster, const std::uint64_t correlationId, const std::uint32_t accountId)
+    static void query(FakeCluster& cluster, const std::uint64_t correlationId, const std::uint32_t accountId,
+                      const sbe::Scope::Value scope = sbe::Scope::ACCOUNT)
     {
         cluster.sequence({ 0, FEED, 9, encoded<sbe::RiskQuery>([&](sbe::RiskQuery& message) {
-                               message.correlationId(correlationId).accountId(accountId).scope(sbe::Scope::ACCOUNT);
+                               message.correlationId(correlationId).accountId(accountId).scope(scope);
                            }) });
+    }
+
+    struct Queried
+    {
+        sbe::QueryStatus::Value status;
+        std::int64_t cut;
+        std::int64_t valuationTimeNs;
+        AccountRisk risk;
+    };
+
+    // By correlationId. Fails if a query has two.
+    static std::map<std::uint64_t, Queried> queryReplies(const FakeCluster& cluster)
+    {
+        std::map<std::uint64_t, Queried> replies;
+        cluster.forEach<sbe::RiskQueryReply>([&](const Sequenced&, const sbe::RiskQueryReply& reply) {
+            const Queried queried{ reply.status(),
+                                   reply.cut(),
+                                   reply.valuationTimeNs(),
+                                   { { reply.valueAtRisk99(), reply.expectedShortfall975() },
+                                     { reply.value(), reply.delta(), reply.gamma(), reply.vega(), reply.theta() } } };
+            EXPECT_TRUE(replies.emplace(reply.correlationId(), queried).second);
+        });
+        return replies;
+    }
+
+    static void expectNear(const AccountRisk& actual, const AccountRisk& expected, const double tolerance)
+    {
+        const auto near = [&](const double a, const double b) { EXPECT_NEAR(a, b, tolerance * std::abs(b)); };
+        near(actual.tail.valueAtRisk99, expected.tail.valueAtRisk99);
+        near(actual.tail.expectedShortfall975, expected.tail.expectedShortfall975);
+        near(actual.exposure.value, expected.exposure.value);
+        near(actual.exposure.delta, expected.exposure.delta);
+        near(actual.exposure.gamma, expected.exposure.gamma);
+        near(actual.exposure.vega, expected.exposure.vega);
+        near(actual.exposure.theta, expected.exposure.theta);
     }
 
     static void check(FakeCluster& cluster, const std::uint64_t correlationId, const std::uint32_t accountId,
@@ -538,7 +597,7 @@ TEST_F(RiskServerTest, WhatWasComputedBeforeAFailoverIsNotPublished)
     cluster->expectEqualStates();
 }
 
-TEST_F(RiskServerTest, EveryQueryIsAnsweredOnceAndFromTheRunBeforeIt)
+TEST_F(RiskServerTest, EveryQueryIsAnsweredOnce)
 {
     for (std::size_t sequenced = 0; sequenced <= 4; ++sequenced)
     {
@@ -577,14 +636,167 @@ TEST_F(RiskServerTest, EveryQueryIsAnsweredOnceAndFromTheRunBeforeIt)
             else
             {
                 EXPECT_EQ(reply.status(), sbe::QueryStatus::OK);
-                EXPECT_EQ(reply.cut(), first.cut);
-                EXPECT_EQ(reply.valueAtRisk99(), first.accounts.at(reply.accountId()).tail.valueAtRisk99);
+                EXPECT_GE(reply.cut(), first.cut);
+                EXPECT_LT(reply.cut(), entry.seqNo);
             }
         });
         EXPECT_EQ(replies, (std::map<std::uint64_t, int>{ { 1, 1 }, { 2, 1 }, { 3, 1 }, { 4, 1 } }));
         EXPECT_TRUE(cluster->leader().state().openQueries().empty());
         cluster->expectEqualStates();
     }
+}
+
+TEST_F(RiskServerTest, AQueryIsAnsweredFromTheLiveFigures)
+{
+    auto cluster = readyCluster();
+    cluster->heartbeat();
+    cluster->settle();
+    const auto run = *cluster->leader().state().lastRun();
+    const auto account = m_feed.accountId(1);
+    fill(*cluster, account, 2, 50);
+    fill(*cluster, account, 19, -20);
+    setSpot(*cluster, 1, 1.1 * cluster->leader().state().inputs().market.at(1).spot);
+    const auto cut = cluster->leader().state().lastInputSeqNo();
+    cluster->takeInPrices();
+    query(*cluster, 1, account);
+    query(*cluster, 2, 0, sbe::Scope::BOOK);
+    query(*cluster, 3, 5'000);
+    cluster->settle();
+    ASSERT_EQ(cluster->completedRuns().size(), 1u) << "no run has these yet";
+
+    auto now = cluster->leader().state().cutForChecks(run.valuationTimeNs);
+    now.isForChecks = false;
+    const auto expected = CutCalculator(fastCpu).compute(now, {}, 1);
+    const auto found = std::ranges::find(expected.accountIds, account) - expected.accountIds.begin();
+    const auto replies = queryReplies(*cluster);
+    for (const std::uint64_t id : { 1, 2 })
+    {
+        EXPECT_EQ(replies.at(id).status, sbe::QueryStatus::OK);
+        EXPECT_EQ(replies.at(id).cut, cut);
+        EXPECT_EQ(replies.at(id).valuationTimeNs, run.valuationTimeNs);
+    }
+    // Whole millionths against single precision.
+    expectNear(replies.at(1).risk, expected.report.accounts.at(static_cast<std::size_t>(found)), 1e-6);
+    expectNear(replies.at(2).risk, expected.report.book, 1e-6);
+    EXPECT_EQ(replies.at(3).status, sbe::QueryStatus::UNKNOWN_ACCOUNT);
+}
+
+// Better old figures, which say how old they are, than none.
+TEST_F(RiskServerTest, AQueryGetsTheLastRunIfThereAreNoLiveFigures)
+{
+    auto cluster = readyCluster();
+    cluster->heartbeat();
+    cluster->settle();
+    const auto run = *cluster->leader().state().lastRun();
+    cluster->sequence({ 0, FEED, -1, encoded<sbe::InstrumentDefinition>([](sbe::InstrumentDefinition& message) {
+                            message.instrumentId(90).underlyingId(1).strike(0.0).multiplier(1.0).expiryNs(0).kind(
+                                sbe::InstrumentKind::FUTURE);
+                        }) });
+    const auto account = m_feed.accountId(1);
+    fill(*cluster, account, 90, 1); // it has no price
+    const auto last = cluster->leader().state().lastInputSeqNo();
+    query(*cluster, 1, account);
+    query(*cluster, 2, m_feed.accountId(2));
+    cluster->settle();
+    const auto replies = queryReplies(*cluster);
+    EXPECT_EQ(replies.at(1).cut, run.cut);
+    EXPECT_EQ(replies.at(1).risk.tail.valueAtRisk99, run.accounts.at(account).tail.valueAtRisk99);
+    EXPECT_EQ(replies.at(2).cut, last);
+}
+
+TEST_F(RiskServerTest, ANewLeaderHasTheLiveFigures)
+{
+    auto cluster = readyCluster();
+    cluster->catchUp();
+    cluster->heartbeat();
+    cluster->settle();
+    cluster->letFollowersWork();
+    const auto account = m_feed.accountId(1);
+    fill(*cluster, account, 2, 50);
+    setSpot(*cluster, 1, 150.0);
+    query(*cluster, 48, account);
+    check(*cluster, 49, account, 2, 10);
+    cluster->letFollowersWork();
+    EXPECT_TRUE(cluster->inFlight.empty()) << "a follower says nothing";
+    cluster->settle();
+    cluster->takeInPrices();
+    const auto before = checked(*cluster, account, 2, 10);
+
+    cluster->failOver();
+    check(*cluster, 50, account, 2, 10);
+    query(*cluster, 51, account);
+    cluster->leader().doWork(); // the worker does nothing
+    cluster->sequenceInFlight(2);
+    const auto after = checkReplies(*cluster).at(50);
+    EXPECT_EQ(after.before, before.before);
+    EXPECT_EQ(after.after, before.after);
+    EXPECT_EQ(after.cut, before.cut);
+    EXPECT_EQ(queryReplies(*cluster).at(51).risk.tail.valueAtRisk99, before.before);
+}
+
+TEST_F(RiskServerTest, AFollowerRenewsItsFiguresAndWaitsAfterAFailure)
+{
+    auto cluster = readyCluster();
+    auto& follower = *cluster->replicas[1];
+    cluster->heartbeat();
+    EXPECT_EQ(follower.server.doWork(), 0) << "it has to catch up first";
+    cluster->catchUp();
+    const auto works = [&] {
+        int work = 0;
+        for (int i = 0; i < 5; ++i)
+        {
+            work += follower.server.doWork();
+            follower.worker.compute();
+            follower.pricing.finish();
+        }
+        return work;
+    };
+    EXPECT_GT(works(), 0);
+    EXPECT_EQ(works(), 0);
+    for (int i = 0; i < 9; ++i)
+    {
+        cluster->heartbeat();
+        EXPECT_EQ(works(), 0);
+    }
+    cluster->heartbeat();
+    EXPECT_GT(works(), 0) << "options age";
+    EXPECT_EQ(works(), 0);
+
+    sendScenarios(*cluster, -0.9); // which cannot be
+    EXPECT_GT(works(), 0);
+    cluster->heartbeat();
+    EXPECT_EQ(works(), 0) << "not over and over";
+    sendScenarios(*cluster, 0.1);
+    for (int i = 0; i < 10; ++i)
+    {
+        cluster->heartbeat();
+    }
+    EXPECT_GT(works(), 0);
+    EXPECT_TRUE(cluster->inFlight.empty());
+}
+
+// What it accepted before it lost the lead is open again, and must not count twice when it leads once more.
+TEST_F(RiskServerTest, ALeaderThatComesBackForgetsWhatItAccepted)
+{
+    auto cluster = readyCluster();
+    cluster->catchUp();
+    cluster->heartbeat();
+    cluster->settle();
+    define(*cluster, 100, {}, {});
+    const double limit = checked(*cluster, 100, 2, 1'000).after;
+    define(*cluster, 100, {}, { 1.5 * limit, {} });
+    cluster->letFollowersWork();
+    check(*cluster, 50, 100, 2, 1'000, 501);
+    cluster->leader().doWork();
+    ASSERT_EQ(cluster->inFlight.size(), 1u);
+    for (std::size_t i = 0; i < cluster->replicas.size(); ++i)
+    {
+        cluster->failOver();
+    }
+    cluster->settle();
+    EXPECT_EQ(checkReplies(*cluster).at(50).decision, sbe::CheckDecision::ACCEPTED);
+    EXPECT_EQ(checked(*cluster, 100, 2, 1'000).decision, sbe::CheckDecision::VALUE_AT_RISK_LIMIT);
+    cluster->expectEqualStates();
 }
 
 TEST_F(RiskServerTest, ALeaderThatComesBackSendsWhatWasLost)
@@ -1783,6 +1995,7 @@ TEST_F(RiskServerTest, ChecksKeepUpWithEverythingOnTheLog)
         return static_cast<std::uint32_t>((random >> 33) % below);
     };
     const auto cluster = readyCluster();
+    cluster->catchUp(); // so that a book goes on from leader to leader
     const auto sequence = [&](std::vector<char> bytes) { cluster->sequence({ 0, FEED, -1, std::move(bytes) }); };
     const RiskLimits none;
     define(*cluster, 1, {}, { 0.0, {} }); // broken by every trade that adds, so that the reply gives the figure
@@ -1855,8 +2068,12 @@ TEST_F(RiskServerTest, ChecksKeepUpWithEverythingOnTheLog)
                 cluster->settle();
                 break;
             case 8:
-                if (next(5) == 0)
+                cluster->letFollowersWork();
+                if (next(3) == 0)
                 {
+                    check(*cluster, 100'000 + static_cast<std::uint64_t>(step), account, instrument, quantity,
+                          100'000 + static_cast<std::uint64_t>(step));
+                    cluster->leader().doWork(); // it may be accepted, but the reply is lost
                     cluster->failOver();
                 }
                 break;
@@ -1914,6 +2131,11 @@ TEST_F(RiskServerTest, ChecksGoOnWhilePricesAreWorkedOut)
     const auto meanwhile = answer(2);
     EXPECT_EQ(meanwhile.cut, priced - 1);
     EXPECT_EQ(meanwhile.before, before.after) << "the fill counts, at the old price";
+    query(*cluster, 1, 5'000);
+    cluster->leader().doWork();
+    cluster->sequenceInFlight(1);
+    EXPECT_EQ(queryReplies(*cluster).at(1).cut, priced - 1);
+    EXPECT_EQ(queryReplies(*cluster).at(1).risk.tail.valueAtRisk99, before.after);
 
     cluster->takeInPrices();
     const auto after = answer(3);

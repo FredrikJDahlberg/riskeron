@@ -100,6 +100,16 @@ class ScenarioBookTest : public testing::Test
             {
                 ASSERT_EQ(tail->valueAtRisk99, expectedTail->valueAtRisk99);
                 ASSERT_EQ(tail->expectedShortfall975, expectedTail->expectedShortfall975);
+                // Not to the last digit: a future's delta is made with the spot, which cancels out but for the
+                // rounding.
+                const auto near = [](const double a, const double b) { EXPECT_NEAR(a, b, 1e-12 * std::abs(b) + 1e-9); };
+                const auto exposure = actual.riskOf(holder)->exposure;
+                const auto expectedExposure = expected.riskOf(holder)->exposure;
+                near(exposure.value, expectedExposure.value);
+                near(exposure.delta, expectedExposure.delta);
+                near(exposure.gamma, expectedExposure.gamma);
+                near(exposure.vega, expectedExposure.vega);
+                near(exposure.theta, expectedExposure.theta);
             }
         }
     }
@@ -469,11 +479,18 @@ TEST_F(ScenarioBookTest, AgreesWithTheReference)
         }
         const auto model = modelOf(reference, 0);
         ReferenceBackend backend;
-        const auto tail = computeRisk(backend, model.portfolio, model.market, *m_scenarios).book.tail;
+        const auto [tail, exposure] = computeRisk(backend, model.portfolio, model.market, *m_scenarios).book;
         const auto actual = book.tailOf(holder);
         ASSERT_TRUE(actual);
         EXPECT_NEAR(actual->valueAtRisk99, tail.valueAtRisk99, 1e-4 * tail.valueAtRisk99);
         EXPECT_NEAR(actual->expectedShortfall975, tail.expectedShortfall975, 1e-4 * tail.expectedShortfall975);
+        // Both in double precision, but added up in another order.
+        const auto live = book.riskOf(holder)->exposure;
+        EXPECT_NEAR(live.value, exposure.value, 1e-9 * std::abs(exposure.value));
+        EXPECT_NEAR(live.delta, exposure.delta, 1e-9 * std::abs(exposure.delta));
+        EXPECT_NEAR(live.gamma, exposure.gamma, 1e-9 * std::abs(exposure.gamma));
+        EXPECT_NEAR(live.vega, exposure.vega, 1e-9 * std::abs(exposure.vega));
+        EXPECT_NEAR(live.theta, exposure.theta, 1e-9 * std::abs(exposure.theta));
     };
     expect({ Kind::Account, 1 }, { 1 });
     expect({ Kind::Account, 2 }, { 2 });
