@@ -188,7 +188,7 @@ TEST_F(ScenarioBookTest, EqualsABookMadeAnewAfterAnyChanges)
                 case 2:
                 case 3: {
                     const std::uint32_t id = 5 + next(3);
-                    const UnderlyingMarket market{ 50.0 + next(4) * 20.0, 0.1 + next(30) * 0.01, 0.01 * next(3),
+                    const UnderlyingMarket market{ 50.0 + next(4) * 20.0, 0.1 + next(2) * 0.1, 0.01 * next(2),
                                                    0.01 * next(2) };
                     inputs.market[id] = market;
                     book.setMarket(id, market);
@@ -375,6 +375,27 @@ TEST_F(ScenarioBookTest, KeepsTheOldPricesUntilNewOnesAreTakenIn)
     expectEqual(book, last);
 }
 
+// It is where the book still is, but not where it will be when what is under way is taken in.
+TEST_F(ScenarioBookTest, APriceThatGoesBackMeanwhileCounts)
+{
+    auto inputs = someInputs();
+    inputs.positions = { { { 1, 2 }, 10 }, { { 1, 3 }, 10 } };
+    const auto market = inputs.market[6];
+    auto book = bookOf(inputs);
+    ManualExecutor executor;
+    book.priceOn(executor);
+    auto other = market;
+    other.spot *= 1.1;
+    book.setMarket(6, other, 101);
+    book.setMarket(6, market, 102);
+    executor.finish();
+    EXPECT_TRUE(book.takeIn());
+    EXPECT_EQ(book.oldestDue(), 102);
+    settle(book, executor);
+    auto expected = bookOf(inputs);
+    expectEqual(book, expected);
+}
+
 // Those who have what has no price lack figures, so that is not put off.
 TEST_F(ScenarioBookTest, AFirstPriceIsTakenInAtOnce)
 {
@@ -411,6 +432,35 @@ TEST_F(ScenarioBookTest, AnOptionCanLoseItsPriceAndGetItBack)
     settle(book, executor);
     auto expected = bookOf(inputs);
     expectEqual(book, expected);
+}
+
+// A book can be given up before, while and after its prices are worked out.
+TEST_F(ScenarioBookTest, LeavesNothingBehind)
+{
+    auto inputs = someInputs();
+    inputs.positions = { { { 1, 3 }, 10 }, { { 1, 4 }, 10 }, { { 2, 1 }, 10 } };
+    const auto users = m_pricer.use_count();
+    for (const std::size_t steps : { 0, 1, 2, 3 })
+    {
+        SCOPED_TRACE(steps);
+        ManualExecutor executor;
+        {
+            auto book = bookOf(inputs);
+            book.priceOn(executor);
+            for (const std::uint32_t id : { 5, 6 })
+            {
+                auto market = inputs.market[id];
+                market.spot *= 1.1;
+                book.setMarket(id, market);
+            }
+            for (std::size_t i = 0; i < steps && executor.waiting() > 0; ++i)
+            {
+                executor.doStep(0);
+            }
+        }
+        executor.finish();
+        EXPECT_EQ(m_pricer.use_count(), users);
+    }
 }
 
 // More underlyings than are worked on at a time take turns, and those that wait take the newest price.

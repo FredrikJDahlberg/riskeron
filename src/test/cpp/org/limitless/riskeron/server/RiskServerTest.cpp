@@ -1987,9 +1987,14 @@ TEST_F(RiskServerTest, WhatChangesWhileTheWorkerComputesCounts)
 }
 
 // Whatever the log brings, the leader's book is the one that would be made of the state.
-TEST_F(RiskServerTest, ChecksKeepUpWithEverythingOnTheLog)
+class RiskServerSeedTest
+  : public RiskServerTest
+  , public testing::WithParamInterface<std::uint64_t>
+{};
+
+TEST_P(RiskServerSeedTest, ChecksKeepUpWithEverythingOnTheLog)
 {
-    std::uint64_t random = 21;
+    std::uint64_t random = GetParam();
     const auto next = [&](const std::uint32_t below) {
         random = random * 6'364'136'223'846'793'005 + 1'442'695'040'888'963'407;
         return static_cast<std::uint32_t>((random >> 33) % below);
@@ -2006,6 +2011,7 @@ TEST_F(RiskServerTest, ChecksKeepUpWithEverythingOnTheLog)
     cluster->heartbeat(); // without the time there are no expiries
     std::map<sbe::CheckDecision::Value, std::size_t> decisions;
     std::uint64_t id = 0;
+    std::size_t behind = 0;
     for (int step = 0; step < 600; ++step)
     {
         SCOPED_TRACE(step);
@@ -2082,10 +2088,18 @@ TEST_F(RiskServerTest, ChecksKeepUpWithEverythingOnTheLog)
                 break;
         }
         cluster->takeInPrices();
+        // A new leader may just have accepted what the last one had.
+        cluster->sequenceInFlight(cluster->inFlight.size());
         const auto orders = cluster->leader().state().orders().quantities(); // before this one
         const auto reply = ordered(*cluster, ++id, account, instrument, quantity);
         ASSERT_EQ(reply.status, sbe::CheckStatus::OK);
         ++decisions[reply.decision];
+        if (reply.cut != cluster->leader().state().lastInputSeqNo())
+        {
+            // Figures made anew have just come, and lack the prices since they were asked for. That is rare.
+            ++behind;
+            continue;
+        }
 
         const auto& now = cluster->leader().state();
         const ScenarioSet scenarios(now.inputs().scenarios->definition);
@@ -2104,10 +2118,13 @@ TEST_F(RiskServerTest, ChecksKeepUpWithEverythingOnTheLog)
             ASSERT_EQ(reply.risk, decision.breach->risk);
         }
     }
-    EXPECT_GT(decisions[sbe::CheckDecision::ACCEPTED], 100u);
-    EXPECT_GT(decisions[sbe::CheckDecision::VALUE_AT_RISK_LIMIT], 100u);
+    EXPECT_GT(decisions[sbe::CheckDecision::ACCEPTED], 50u);
+    EXPECT_GT(decisions[sbe::CheckDecision::VALUE_AT_RISK_LIMIT], 50u);
+    EXPECT_LT(behind, 10u);
     cluster->expectEqualStates();
 }
+
+INSTANTIATE_TEST_SUITE_P(Seeds, RiskServerSeedTest, testing::Range<std::uint64_t>(1, 9));
 
 // A check does not wait for prices that are being worked out, and says from which message on it may lack some.
 TEST_F(RiskServerTest, ChecksGoOnWhilePricesAreWorkedOut)

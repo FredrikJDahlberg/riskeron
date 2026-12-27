@@ -52,6 +52,7 @@ struct ScenarioBook::Mailbox
 {
     std::mutex mutex;
     std::vector<std::shared_ptr<Repricing>> done;
+    bool isClosed = false; // the book is gone. What is done has the mailbox too, so left here it would never be freed.
 };
 
 // Made and taken in by the book's thread. In between it belongs to the executor's threads, which only read what the
@@ -143,7 +144,10 @@ struct ScenarioBook::Repricing : std::enable_shared_from_this<Repricing>
         if (parts.fetch_sub(1) == 1)
         {
             const std::lock_guard lock(mailbox->mutex);
-            mailbox->done.push_back(shared_from_this()); // there is room reserved
+            if (!mailbox->isClosed)
+            {
+                mailbox->done.push_back(shared_from_this()); // there is room reserved
+            }
         }
     }
 };
@@ -174,6 +178,13 @@ ScenarioBook::~ScenarioBook()
         {
             due.repricing->isGivenUp = true;
         }
+    }
+    if (m_mailbox != nullptr)
+    {
+        std::vector<std::shared_ptr<Repricing>> done; // freed after the lock
+        const std::lock_guard lock(m_mailbox->mutex);
+        m_mailbox->isClosed = true;
+        done.swap(m_mailbox->done);
     }
 }
 
@@ -208,6 +219,12 @@ void ScenarioBook::setInstrument(const std::uint32_t instrumentId, const ListedI
 void ScenarioBook::setMarket(const std::uint32_t underlyingId, const UnderlyingMarket& market, const std::int64_t seqNo)
 {
     m_market.insert_or_assign(underlyingId, market);
+    if (const auto due = m_due.find(underlyingId);
+        due != m_due.end() && due->second.repricing != nullptr && !due->second.next)
+    {
+        // Even if it has not moved from what the units are of: they are about to be of something else.
+        due->second.next = seqNo;
+    }
     const auto found = m_listedOn.find(underlyingId);
     if (found == m_listedOn.end())
     {
@@ -234,15 +251,10 @@ void ScenarioBook::setMarket(const std::uint32_t underlyingId, const UnderlyingM
     {
         return;
     }
-    const auto [entry, isNew] = m_due.try_emplace(underlyingId, Due{ nullptr, seqNo, {} });
-    if (isNew)
+    if (m_due.try_emplace(underlyingId, Due{ nullptr, seqNo, {} }).second)
     {
         m_turns.push_back(underlyingId);
         startRepricing();
-    }
-    else if (entry->second.repricing != nullptr && !entry->second.next)
-    {
-        entry->second.next = seqNo;
     }
 }
 
