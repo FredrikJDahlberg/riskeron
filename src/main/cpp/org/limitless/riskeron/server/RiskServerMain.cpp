@@ -84,7 +84,8 @@ class Replica final
                              payload.sourceId(),
                              payload.connectionId(),
                              payload.groupMask(),
-                             { payload.payload(), payload.payloadLength() } });
+                             { payload.payload(), payload.payloadLength() },
+                             payload.clusterTimestampNs() });
         if (m_logRuns)
         {
             logRun(payload.clusterSeqNo());

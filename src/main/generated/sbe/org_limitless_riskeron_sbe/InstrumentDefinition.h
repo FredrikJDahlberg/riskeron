@@ -94,6 +94,7 @@
 
 
 #include "CheckDecision.h"
+#include "MarketState.h"
 #include "AccountStatus.h"
 #include "MessageHeader.h"
 #include "Scope.h"
@@ -124,10 +125,10 @@ private:
     }
 
 public:
-    static constexpr std::uint16_t SBE_BLOCK_LENGTH = static_cast<std::uint16_t>(33);
+    static constexpr std::uint16_t SBE_BLOCK_LENGTH = static_cast<std::uint16_t>(37);
     static constexpr std::uint16_t SBE_TEMPLATE_ID = static_cast<std::uint16_t>(1);
     static constexpr std::uint16_t SBE_SCHEMA_ID = static_cast<std::uint16_t>(260);
-    static constexpr std::uint16_t SBE_SCHEMA_VERSION = static_cast<std::uint16_t>(4);
+    static constexpr std::uint16_t SBE_SCHEMA_VERSION = static_cast<std::uint16_t>(5);
     static constexpr const char* SBE_SEMANTIC_VERSION = "1.0";
 
     enum MetaAttribute
@@ -182,7 +183,7 @@ public:
 
     SBE_NODISCARD static SBE_CONSTEXPR std::uint16_t sbeBlockLength() SBE_NOEXCEPT
     {
-        return static_cast<std::uint16_t>(33);
+        return static_cast<std::uint16_t>(37);
     }
 
     SBE_NODISCARD static SBE_CONSTEXPR std::uint64_t sbeBlockAndHeaderLength() SBE_NOEXCEPT
@@ -202,7 +203,7 @@ public:
 
     SBE_NODISCARD static SBE_CONSTEXPR std::uint16_t sbeSchemaVersion() SBE_NOEXCEPT
     {
-        return static_cast<std::uint16_t>(4);
+        return static_cast<std::uint16_t>(5);
     }
 
     SBE_NODISCARD static const char *sbeSemanticVersion() SBE_NOEXCEPT
@@ -699,6 +700,74 @@ public:
         return *this;
     }
 
+    SBE_NODISCARD static const char *marketIdMetaAttribute(const MetaAttribute metaAttribute) SBE_NOEXCEPT
+    {
+        switch (metaAttribute)
+        {
+            case MetaAttribute::PRESENCE: return "optional";
+            default: return "";
+        }
+    }
+
+    static SBE_CONSTEXPR std::uint16_t marketIdId() SBE_NOEXCEPT
+    {
+        return 7;
+    }
+
+    SBE_NODISCARD static SBE_CONSTEXPR std::uint64_t marketIdSinceVersion() SBE_NOEXCEPT
+    {
+        return 5;
+    }
+
+    SBE_NODISCARD bool marketIdInActingVersion() SBE_NOEXCEPT
+    {
+        return m_actingVersion >= marketIdSinceVersion();
+    }
+
+    SBE_NODISCARD static SBE_CONSTEXPR std::size_t marketIdEncodingOffset() SBE_NOEXCEPT
+    {
+        return 33;
+    }
+
+    static SBE_CONSTEXPR std::uint32_t marketIdNullValue() SBE_NOEXCEPT
+    {
+        return SBE_NULLVALUE_UINT32;
+    }
+
+    static SBE_CONSTEXPR std::uint32_t marketIdMinValue() SBE_NOEXCEPT
+    {
+        return UINT32_C(0x0);
+    }
+
+    static SBE_CONSTEXPR std::uint32_t marketIdMaxValue() SBE_NOEXCEPT
+    {
+        return UINT32_C(0xfffffffe);
+    }
+
+    static SBE_CONSTEXPR std::size_t marketIdEncodingLength() SBE_NOEXCEPT
+    {
+        return 4;
+    }
+
+    SBE_NODISCARD std::uint32_t marketId() const SBE_NOEXCEPT
+    {
+        if (m_actingVersion < 5)
+        {
+            return UINT32_C(0xffffffff);
+        }
+
+        std::uint32_t val;
+        std::memcpy(&val, m_buffer + m_offset + 33, sizeof(std::uint32_t));
+        return SBE_LITTLE_ENDIAN_ENCODE_32(val);
+    }
+
+    InstrumentDefinition &marketId(const std::uint32_t value) SBE_NOEXCEPT
+    {
+        std::uint32_t val = SBE_LITTLE_ENDIAN_ENCODE_32(value);
+        std::memcpy(m_buffer + m_offset + 33, &val, sizeof(std::uint32_t));
+        return *this;
+    }
+
 public:
     InstrumentDefinition &sbeSetAllFields(
         const std::uint32_t instrumentId,
@@ -706,7 +775,8 @@ public:
         const double strike,
         const double multiplier,
         const std::int64_t expiryNs,
-        const InstrumentKind::Value kind
+        const InstrumentKind::Value kind,
+        const std::uint32_t marketId
     )
     {
         this->instrumentId(instrumentId);
@@ -715,6 +785,7 @@ public:
         this->multiplier(multiplier);
         this->expiryNs(expiryNs);
         this->kind(kind);
+        this->marketId(marketId);
         return *this;
     }
 
@@ -757,6 +828,10 @@ friend std::basic_ostream<CharT, Traits> & operator << (
     builder << ", ";
     builder << R"("kind": )";
     builder << '"' << writer.kind() << '"';
+
+    builder << ", ";
+    builder << R"("marketId": )";
+    builder << +writer.marketId();
 
     builder << '}';
 

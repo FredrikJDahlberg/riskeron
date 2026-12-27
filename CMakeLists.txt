@@ -91,6 +91,7 @@ set_source_files_properties(${MAIN_PATH}/FastCpuBackend.cpp ${MAIN_PATH}/detail/
 add_library(riskeron_server_core STATIC
         ${MAIN_PATH}/server/Accounts.cpp
         ${MAIN_PATH}/server/Executor.cpp
+        ${MAIN_PATH}/server/Markets.cpp
         ${MAIN_PATH}/server/OpenOrders.cpp
         ${MAIN_PATH}/server/RiskServer.cpp
         ${MAIN_PATH}/server/RiskState.cpp
@@ -139,10 +140,12 @@ if(RISKERON_BUILD_TESTS)
             ${TEST_PATH}/StressTest.cpp
             ${TEST_PATH}/server/AccountsTest.cpp
             ${TEST_PATH}/server/ExecutorTest.cpp
+            ${TEST_PATH}/server/MarketsTest.cpp
             ${TEST_PATH}/server/OpenOrdersTest.cpp
             ${TEST_PATH}/server/RiskServerTest.cpp
             ${TEST_PATH}/server/RiskStateTest.cpp
-            ${TEST_PATH}/server/ScenarioBookTest.cpp)
+            ${TEST_PATH}/server/ScenarioBookTest.cpp
+            ${TEST_PATH}/server/SyntheticFeedTest.cpp)
     target_link_libraries(riskeron_tests PRIVATE riskeron_server_core GTest::gtest_main)
     # GoogleTest's own headers warn with recent versions of Clang.
     include(CheckCXXCompilerFlag)

@@ -12,6 +12,7 @@
 #include "org_limitless_riskeron_sbe/FuturePrice.h"
 #include "org_limitless_riskeron_sbe/InstrumentDefinition.h"
 #include "org_limitless_riskeron_sbe/MarketData.h"
+#include "org_limitless_riskeron_sbe/MarketStateChange.h"
 #include "org_limitless_riskeron_sbe/MessageHeader.h"
 #include "org_limitless_riskeron_sbe/OrderClosed.h"
 #include "org_limitless_riskeron_sbe/RiskQuery.h"
@@ -88,6 +89,20 @@ class Decoder
             if (m_version < Message::decisionSinceVersion())
             {
                 return Message::decisionEncodingOffset();
+            }
+        }
+        if constexpr (std::is_same_v<Message, sbe::TradeCheckReply> || std::is_same_v<Message, sbe::RiskQueryReply>)
+        {
+            if (m_version < Message::marketStateSinceVersion())
+            {
+                return Message::marketStateEncodingOffset();
+            }
+        }
+        if constexpr (std::is_same_v<Message, sbe::InstrumentDefinition> || std::is_same_v<Message, sbe::MarketData>)
+        {
+            if (m_version < Message::marketIdSinceVersion())
+            {
+                return Message::marketIdEncodingOffset();
             }
         }
         if constexpr (std::is_same_v<Message, sbe::Fill> || std::is_same_v<Message, sbe::TradeCheck>)

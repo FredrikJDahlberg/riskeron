@@ -13,6 +13,7 @@
 #include "org/limitless/riskeron/RiskEngine.hpp"
 #include "org/limitless/riskeron/Scenarios.hpp"
 #include "org/limitless/riskeron/server/Accounts.hpp"
+#include "org/limitless/riskeron/server/Markets.hpp"
 #include "org/limitless/riskeron/server/OpenOrders.hpp"
 
 namespace org::limitless::riskeron::server {
@@ -163,7 +164,9 @@ class RiskState
 
     // Inputs. seqNo is the clusterSeqNo of the message.
 
-    bool onInstrument(std::int64_t seqNo, std::uint32_t instrumentId, const ListedInstrument& instrument);
+    /** @param marketId where it is traded, or nothing if that is not known */
+    bool onInstrument(std::int64_t seqNo, std::uint32_t instrumentId, const ListedInstrument& instrument,
+                      std::optional<std::uint32_t> marketId = std::nullopt);
     bool onMarket(std::int64_t seqNo, std::uint32_t underlyingId, const UnderlyingMarket& market);
     bool onFuturePrice(std::int64_t seqNo, std::uint32_t instrumentId, double price);
     bool onFill(std::int64_t seqNo, std::uint32_t accountId, std::uint32_t instrumentId, std::int64_t quantity,
@@ -185,6 +188,18 @@ class RiskState
     bool onAccount(std::uint32_t accountId, const AccountDefinition& definition);
     bool onBookLimits(const RiskLimits& limits);
     void onStatus(const RiskSubject& subject, TradingStatus status);
+
+    // Markets. They change no figure either. A time is that of the message on the log.
+
+    /**
+     * @param underlyingId nothing for the whole market
+     * @param sinceNs      by the market's clock
+     */
+    void onMarketState(std::uint32_t marketId, std::optional<std::uint32_t> underlyingId, MarketState state,
+                       std::int64_t sinceNs, std::int64_t clusterTimeNs);
+
+    /** A price from the market was sequenced. */
+    void onPriceFrom(std::uint32_t marketId, std::int64_t clusterTimeNs);
 
     /** The cluster's clock. Makes a cut if one is due and the inputs have changed since the last. */
     void onTime(std::int64_t clusterTimeNs);
@@ -263,6 +278,17 @@ class RiskState
         return m_accounts;
     }
 
+    [[nodiscard]] const Markets& markets() const
+    {
+        return m_markets;
+    }
+
+    /** Of the market of an instrument; unknown if it is not defined. */
+    [[nodiscard]] MarketStatus marketOf(std::uint32_t instrumentId) const;
+
+    /** The least open state of what the account or the book holds, and the longest that one was not heard. */
+    [[nodiscard]] MarketStatus marketOf(const RiskSubject& subject) const;
+
     [[nodiscard]] const OpenOrders& orders() const
     {
         return m_orders;
@@ -287,6 +313,10 @@ class RiskState
 
     void install(std::int64_t seqNo, ScenarioParameters parameters);
 
+    // Where the instrument is traded and on what, or nothing if the market is not known.
+    [[nodiscard]] std::optional<Markets::Part> partOf(std::uint32_t instrumentId) const;
+    void countHeld();
+
     std::shared_ptr<RiskInputs> m_inputs;
     // Of the inputs. Not in a snapshot, because it follows from them. Every change that can affect it updates it: a new
     // price of a known underlying or a fill of a known position cannot, and those are nearly all there are.
@@ -295,6 +325,10 @@ class RiskState
     bool m_isInCut = false;
     Accounts m_accounts; // not in the inputs: a run does without them
     OpenOrders m_orders; // nor are these
+    Markets m_markets;   // nor these
+    // How many positions there are in each part of a market, for the book: to look through them all takes too long. Not
+    // in a snapshot, because it follows from the rest.
+    std::map<std::optional<Markets::Part>, std::uint32_t> m_heldIn;
     std::optional<IncomingScenarios> m_incoming;
     std::int64_t m_lastInputSeqNo = 0;
     Cut m_cut;                       // without inputs once it has a completed run

@@ -436,6 +436,75 @@ Accounts readAccounts(Reader& in)
     return accounts;
 }
 
+void write(Writer& out, const Markets& markets)
+{
+    out.putCount(markets.listings().size());
+    for (const auto& [instrumentId, marketId] : markets.listings())
+    {
+        out.put(instrumentId);
+        out.put(marketId);
+    }
+    out.putCount(markets.markets().size());
+    for (const auto& [id, market] : markets.markets())
+    {
+        out.put(id);
+        out.put(static_cast<std::uint8_t>(market.state));
+        out.put(market.sinceNs.has_value());
+        out.put(market.sinceNs.value_or(0));
+        out.put(market.heardNs);
+    }
+    out.putCount(markets.parts().size());
+    for (const auto& [part, state] : markets.parts())
+    {
+        out.put(part.first);
+        out.put(part.second);
+        out.put(static_cast<std::uint8_t>(state.state));
+        out.put(state.sinceNs);
+    }
+}
+
+MarketState readMarketState(Reader& in)
+{
+    const auto state = static_cast<MarketState>(in.get<std::uint8_t>());
+    if (state > MarketState::Disconnected)
+    {
+        throw std::runtime_error("bad snapshot: market state");
+    }
+    return state;
+}
+
+Markets readMarkets(Reader& in)
+{
+    std::map<std::uint32_t, std::uint32_t> listings;
+    for (std::size_t left = in.count(8); left > 0; --left)
+    {
+        const auto instrumentId = in.get<std::uint32_t>();
+        listings.emplace_hint(listings.end(), instrumentId, in.get<std::uint32_t>());
+    }
+    std::map<std::uint32_t, Markets::Market> markets;
+    for (std::size_t left = in.count(22); left > 0; --left)
+    {
+        const auto id = in.get<std::uint32_t>();
+        Markets::Market market;
+        market.state = readMarketState(in);
+        const bool hasSince = in.get<bool>();
+        const auto sinceNs = in.get<std::int64_t>();
+        market.sinceNs = hasSince ? std::optional(sinceNs) : std::nullopt;
+        in.get(market.heardNs);
+        markets.emplace_hint(markets.end(), id, market);
+    }
+    std::map<Markets::Part, Markets::PartState> parts;
+    for (std::size_t left = in.count(17); left > 0; --left)
+    {
+        const auto marketId = in.get<std::uint32_t>();
+        const auto underlyingId = in.get<std::uint32_t>();
+        const auto state = readMarketState(in);
+        parts.emplace_hint(parts.end(), Markets::Part{ marketId, underlyingId },
+                           Markets::PartState{ state, in.get<std::int64_t>() });
+    }
+    return Markets::of(std::move(listings), std::move(markets), std::move(parts));
+}
+
 } // namespace
 
 bool RiskInputs::canBeValued() const
@@ -546,7 +615,7 @@ void RiskState::install(const std::int64_t seqNo, ScenarioParameters parameters)
 }
 
 bool RiskState::onInstrument(const std::int64_t seqNo, const std::uint32_t instrumentId,
-                             const ListedInstrument& instrument)
+                             const ListedInstrument& instrument, const std::optional<std::uint32_t> marketId)
 {
     if (instrument.type > InstrumentType::Future || !isPositive(instrument.multiplier) ||
         (isOption(instrument.type) && !isPositive(instrument.strike)))
@@ -563,6 +632,12 @@ bool RiskState::onInstrument(const std::int64_t seqNo, const std::uint32_t instr
     {
         inputs.futurePrices.erase(instrumentId); // it was of what it is no longer
         m_canBeValued = inputs.canBeValued();
+    }
+    const bool isElsewhere = isAnother || m_markets.marketOf(instrumentId) != marketId;
+    m_markets.list(instrumentId, marketId);
+    if (!isNew && isElsewhere)
+    {
+        countHeld();
     }
     return true;
 }
@@ -619,6 +694,15 @@ bool RiskState::onFill(const std::int64_t seqNo, const std::uint32_t accountId, 
     if (isNew && m_canBeValued)
     {
         m_canBeValued = inputs.canBeValued(instrumentId);
+    }
+    const bool isHeld = before + quantity != 0;
+    if (const auto part = partOf(instrumentId); isHeld && before == 0)
+    {
+        ++m_heldIn[part];
+    }
+    else if (!isHeld && before != 0 && --m_heldIn.at(part) == 0)
+    {
+        m_heldIn.erase(part);
     }
     if (orderId)
     {
@@ -699,6 +783,88 @@ bool RiskState::onBookLimits(const RiskLimits& limits)
 void RiskState::onStatus(const RiskSubject& subject, const TradingStatus status)
 {
     m_accounts.setStatus(subject, status);
+}
+
+void RiskState::onMarketState(const std::uint32_t marketId, const std::optional<std::uint32_t> underlyingId,
+                              const MarketState state, const std::int64_t sinceNs, const std::int64_t clusterTimeNs)
+{
+    if (underlyingId)
+    {
+        m_markets.setState({ marketId, *underlyingId }, state, sinceNs, clusterTimeNs);
+    }
+    else
+    {
+        m_markets.setState(marketId, state, sinceNs, clusterTimeNs);
+    }
+}
+
+void RiskState::onPriceFrom(const std::uint32_t marketId, const std::int64_t clusterTimeNs)
+{
+    m_markets.hear(marketId, clusterTimeNs);
+}
+
+MarketStatus RiskState::marketOf(const std::uint32_t instrumentId) const
+{
+    const auto listed = m_inputs->instruments.find(instrumentId);
+    return listed != m_inputs->instruments.end() ? m_markets.statusOf(instrumentId, listed->second.underlyingId)
+                                                 : MarketStatus{};
+}
+
+std::optional<Markets::Part> RiskState::partOf(const std::uint32_t instrumentId) const
+{
+    const auto marketId = m_markets.marketOf(instrumentId);
+    return marketId ? std::optional(Markets::Part{ *marketId, m_inputs->instruments.at(instrumentId).underlyingId })
+                    : std::nullopt;
+}
+
+void RiskState::countHeld()
+{
+    m_heldIn.clear();
+    for (const auto& [key, quantity] : m_inputs->positions)
+    {
+        if (quantity != 0)
+        {
+            ++m_heldIn[partOf(key.second)];
+        }
+    }
+}
+
+MarketStatus RiskState::marketOf(const RiskSubject& subject) const
+{
+    std::optional<MarketStatus> least;
+    const auto add = [&](const std::optional<Markets::Part>& part) {
+        const auto status = part ? m_markets.statusOf(*part) : MarketStatus{};
+        if (!least)
+        {
+            least = status;
+            return;
+        }
+        if (status.state > least->state)
+        {
+            least->state = status.state;
+            least->sinceNs = status.sinceNs;
+        }
+        // Nothing is less than any time: one that was never heard.
+        least->heardNs = std::min(least->heardNs, status.heardNs);
+    };
+    if (subject.isBook)
+    {
+        for (const auto& [part, count] : m_heldIn)
+        {
+            add(part);
+        }
+        return least.value_or(MarketStatus{});
+    }
+    const auto& positions = m_inputs->positions;
+    for (auto held = positions.lower_bound({ subject.accountId, 0 });
+         held != positions.end() && held->first.first == subject.accountId; ++held)
+    {
+        if (held->second != 0)
+        {
+            add(partOf(held->first.second));
+        }
+    }
+    return least.value_or(MarketStatus{});
 }
 
 void RiskState::onTime(const std::int64_t clusterTimeNs)
@@ -897,6 +1063,7 @@ std::vector<std::uint8_t> RiskState::serialize() const
         out.put(order.instrumentId);
         out.put(order.quantity);
     }
+    write(out, m_markets);
     return out.take();
 }
 
@@ -979,6 +1146,8 @@ RiskState RiskState::deserialize(const std::span<const std::uint8_t> bytes)
             throw std::runtime_error("bad snapshot: orders");
         }
     }
+    state.m_markets = readMarkets(in);
+    state.countHeld();
     if (!in.atEnd())
     {
         throw std::runtime_error("bad snapshot: too long");

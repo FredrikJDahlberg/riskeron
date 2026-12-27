@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 #include "org/limitless/riskeron/SyntheticPortfolio.hpp"
@@ -14,6 +15,8 @@ namespace org::limitless::riskeron::server {
  *
  * Underlyings and instruments have ids from 1, the first instruments being the underlyings; accounts from 1001, all
  * below account 1000. The first and every other one after it have a limit of 0: they may not add to their risk.
+ * Underlyings are traded on market 1, options and futures on market 2. Both are open, but for a halt of the first
+ * underlying on market 1 now and then.
  */
 class SyntheticFeed
 {
@@ -30,6 +33,9 @@ class SyntheticFeed
     /** @param baseTimeNs what expiries count from; the same for every message */
     [[nodiscard]] std::vector<char> message(std::uint64_t index, std::int64_t baseTimeNs) const;
 
+    /** Whether message() makes messages of this kind, and nothing else that its sender sends is of it. */
+    [[nodiscard]] static bool isOfFeed(std::uint16_t templateId);
+
     /** A check for an order, whose id is the correlationId. Goes through the instruments and accounts as index rises.
      */
     [[nodiscard]] std::vector<char> tradeCheck(std::uint64_t index, std::uint64_t correlationId) const;
@@ -44,6 +50,9 @@ class SyntheticFeed
     [[nodiscard]] std::vector<char> correlations(std::size_t part) const;
     [[nodiscard]] std::vector<char> accountDefinition(std::uint32_t index) const;
     [[nodiscard]] std::vector<char> marketData(std::uint32_t underlying, double spotFactor) const;
+    [[nodiscard]] static std::vector<char> marketState(std::uint32_t marketId,
+                                                       std::optional<std::uint32_t> underlyingId, bool isOpen,
+                                                       std::int64_t eventTimeNs);
     [[nodiscard]] std::vector<char> futurePrice(std::uint32_t future, double factor) const;
     [[nodiscard]] std::vector<char> fill(std::uint64_t index, std::uint32_t account, std::uint32_t instrument,
                                          std::int64_t quantity) const;

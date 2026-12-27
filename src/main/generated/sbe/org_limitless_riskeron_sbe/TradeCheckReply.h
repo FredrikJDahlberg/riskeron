@@ -94,6 +94,7 @@
 
 
 #include "CheckDecision.h"
+#include "MarketState.h"
 #include "AccountStatus.h"
 #include "MessageHeader.h"
 #include "Scope.h"
@@ -124,10 +125,10 @@ private:
     }
 
 public:
-    static constexpr std::uint16_t SBE_BLOCK_LENGTH = static_cast<std::uint16_t>(143);
+    static constexpr std::uint16_t SBE_BLOCK_LENGTH = static_cast<std::uint16_t>(160);
     static constexpr std::uint16_t SBE_TEMPLATE_ID = static_cast<std::uint16_t>(12);
     static constexpr std::uint16_t SBE_SCHEMA_ID = static_cast<std::uint16_t>(260);
-    static constexpr std::uint16_t SBE_SCHEMA_VERSION = static_cast<std::uint16_t>(4);
+    static constexpr std::uint16_t SBE_SCHEMA_VERSION = static_cast<std::uint16_t>(5);
     static constexpr const char* SBE_SEMANTIC_VERSION = "1.0";
 
     enum MetaAttribute
@@ -182,7 +183,7 @@ public:
 
     SBE_NODISCARD static SBE_CONSTEXPR std::uint16_t sbeBlockLength() SBE_NOEXCEPT
     {
-        return static_cast<std::uint16_t>(143);
+        return static_cast<std::uint16_t>(160);
     }
 
     SBE_NODISCARD static SBE_CONSTEXPR std::uint64_t sbeBlockAndHeaderLength() SBE_NOEXCEPT
@@ -202,7 +203,7 @@ public:
 
     SBE_NODISCARD static SBE_CONSTEXPR std::uint16_t sbeSchemaVersion() SBE_NOEXCEPT
     {
-        return static_cast<std::uint16_t>(4);
+        return static_cast<std::uint16_t>(5);
     }
 
     SBE_NODISCARD static const char *sbeSemanticVersion() SBE_NOEXCEPT
@@ -1763,6 +1764,207 @@ public:
         return *this;
     }
 
+    SBE_NODISCARD static const char *marketStateMetaAttribute(const MetaAttribute metaAttribute) SBE_NOEXCEPT
+    {
+        switch (metaAttribute)
+        {
+            case MetaAttribute::PRESENCE: return "required";
+            default: return "";
+        }
+    }
+
+    static SBE_CONSTEXPR std::uint16_t marketStateId() SBE_NOEXCEPT
+    {
+        return 23;
+    }
+
+    SBE_NODISCARD static SBE_CONSTEXPR std::uint64_t marketStateSinceVersion() SBE_NOEXCEPT
+    {
+        return 5;
+    }
+
+    SBE_NODISCARD bool marketStateInActingVersion() SBE_NOEXCEPT
+    {
+        return m_actingVersion >= marketStateSinceVersion();
+    }
+
+    SBE_NODISCARD static SBE_CONSTEXPR std::size_t marketStateEncodingOffset() SBE_NOEXCEPT
+    {
+        return 143;
+    }
+
+    SBE_NODISCARD static SBE_CONSTEXPR std::size_t marketStateEncodingLength() SBE_NOEXCEPT
+    {
+        return 1;
+    }
+
+    SBE_NODISCARD std::uint8_t marketStateRaw() const SBE_NOEXCEPT
+    {
+        if (m_actingVersion < 5)
+        {
+            return static_cast<std::uint8_t>(255);
+        }
+
+        std::uint8_t val;
+        std::memcpy(&val, m_buffer + m_offset + 143, sizeof(std::uint8_t));
+        return (val);
+    }
+
+    SBE_NODISCARD MarketState::Value marketState() const
+    {
+        if (m_actingVersion < 5)
+        {
+            return MarketState::NULL_VALUE;
+        }
+
+        std::uint8_t val;
+        std::memcpy(&val, m_buffer + m_offset + 143, sizeof(std::uint8_t));
+        return MarketState::get((val));
+    }
+
+    TradeCheckReply &marketState(const MarketState::Value value) SBE_NOEXCEPT
+    {
+        std::uint8_t val = (value);
+        std::memcpy(m_buffer + m_offset + 143, &val, sizeof(std::uint8_t));
+        return *this;
+    }
+
+    SBE_NODISCARD static const char *marketStateSinceNsMetaAttribute(const MetaAttribute metaAttribute) SBE_NOEXCEPT
+    {
+        switch (metaAttribute)
+        {
+            case MetaAttribute::PRESENCE: return "optional";
+            default: return "";
+        }
+    }
+
+    static SBE_CONSTEXPR std::uint16_t marketStateSinceNsId() SBE_NOEXCEPT
+    {
+        return 24;
+    }
+
+    SBE_NODISCARD static SBE_CONSTEXPR std::uint64_t marketStateSinceNsSinceVersion() SBE_NOEXCEPT
+    {
+        return 5;
+    }
+
+    SBE_NODISCARD bool marketStateSinceNsInActingVersion() SBE_NOEXCEPT
+    {
+        return m_actingVersion >= marketStateSinceNsSinceVersion();
+    }
+
+    SBE_NODISCARD static SBE_CONSTEXPR std::size_t marketStateSinceNsEncodingOffset() SBE_NOEXCEPT
+    {
+        return 144;
+    }
+
+    static SBE_CONSTEXPR std::int64_t marketStateSinceNsNullValue() SBE_NOEXCEPT
+    {
+        return SBE_NULLVALUE_INT64;
+    }
+
+    static SBE_CONSTEXPR std::int64_t marketStateSinceNsMinValue() SBE_NOEXCEPT
+    {
+        return INT64_C(-9223372036854775807);
+    }
+
+    static SBE_CONSTEXPR std::int64_t marketStateSinceNsMaxValue() SBE_NOEXCEPT
+    {
+        return INT64_C(9223372036854775807);
+    }
+
+    static SBE_CONSTEXPR std::size_t marketStateSinceNsEncodingLength() SBE_NOEXCEPT
+    {
+        return 8;
+    }
+
+    SBE_NODISCARD std::int64_t marketStateSinceNs() const SBE_NOEXCEPT
+    {
+        if (m_actingVersion < 5)
+        {
+            return INT64_MIN;
+        }
+
+        std::int64_t val;
+        std::memcpy(&val, m_buffer + m_offset + 144, sizeof(std::int64_t));
+        return SBE_LITTLE_ENDIAN_ENCODE_64(val);
+    }
+
+    TradeCheckReply &marketStateSinceNs(const std::int64_t value) SBE_NOEXCEPT
+    {
+        std::int64_t val = SBE_LITTLE_ENDIAN_ENCODE_64(value);
+        std::memcpy(m_buffer + m_offset + 144, &val, sizeof(std::int64_t));
+        return *this;
+    }
+
+    SBE_NODISCARD static const char *marketHeardNsMetaAttribute(const MetaAttribute metaAttribute) SBE_NOEXCEPT
+    {
+        switch (metaAttribute)
+        {
+            case MetaAttribute::PRESENCE: return "optional";
+            default: return "";
+        }
+    }
+
+    static SBE_CONSTEXPR std::uint16_t marketHeardNsId() SBE_NOEXCEPT
+    {
+        return 25;
+    }
+
+    SBE_NODISCARD static SBE_CONSTEXPR std::uint64_t marketHeardNsSinceVersion() SBE_NOEXCEPT
+    {
+        return 5;
+    }
+
+    SBE_NODISCARD bool marketHeardNsInActingVersion() SBE_NOEXCEPT
+    {
+        return m_actingVersion >= marketHeardNsSinceVersion();
+    }
+
+    SBE_NODISCARD static SBE_CONSTEXPR std::size_t marketHeardNsEncodingOffset() SBE_NOEXCEPT
+    {
+        return 152;
+    }
+
+    static SBE_CONSTEXPR std::int64_t marketHeardNsNullValue() SBE_NOEXCEPT
+    {
+        return SBE_NULLVALUE_INT64;
+    }
+
+    static SBE_CONSTEXPR std::int64_t marketHeardNsMinValue() SBE_NOEXCEPT
+    {
+        return INT64_C(-9223372036854775807);
+    }
+
+    static SBE_CONSTEXPR std::int64_t marketHeardNsMaxValue() SBE_NOEXCEPT
+    {
+        return INT64_C(9223372036854775807);
+    }
+
+    static SBE_CONSTEXPR std::size_t marketHeardNsEncodingLength() SBE_NOEXCEPT
+    {
+        return 8;
+    }
+
+    SBE_NODISCARD std::int64_t marketHeardNs() const SBE_NOEXCEPT
+    {
+        if (m_actingVersion < 5)
+        {
+            return INT64_MIN;
+        }
+
+        std::int64_t val;
+        std::memcpy(&val, m_buffer + m_offset + 152, sizeof(std::int64_t));
+        return SBE_LITTLE_ENDIAN_ENCODE_64(val);
+    }
+
+    TradeCheckReply &marketHeardNs(const std::int64_t value) SBE_NOEXCEPT
+    {
+        std::int64_t val = SBE_LITTLE_ENDIAN_ENCODE_64(value);
+        std::memcpy(m_buffer + m_offset + 152, &val, sizeof(std::int64_t));
+        return *this;
+    }
+
 public:
     TradeCheckReply &sbeSetAllFields(
         const std::int64_t checkSeqNo,
@@ -1786,7 +1988,10 @@ public:
         const Scope::Value decidingScope,
         const std::uint32_t decidingAccountId,
         const double decidingRisk,
-        const double decidingLimit
+        const double decidingLimit,
+        const MarketState::Value marketState,
+        const std::int64_t marketStateSinceNs,
+        const std::int64_t marketHeardNs
     )
     {
         this->checkSeqNo(checkSeqNo);
@@ -1811,6 +2016,9 @@ public:
         this->decidingAccountId(decidingAccountId);
         this->decidingRisk(decidingRisk);
         this->decidingLimit(decidingLimit);
+        this->marketState(marketState);
+        this->marketStateSinceNs(marketStateSinceNs);
+        this->marketHeardNs(marketHeardNs);
         return *this;
     }
 
@@ -1917,6 +2125,18 @@ friend std::basic_ostream<CharT, Traits> & operator << (
     builder << ", ";
     builder << R"("decidingLimit": )";
     builder << +writer.decidingLimit();
+
+    builder << ", ";
+    builder << R"("marketState": )";
+    builder << '"' << writer.marketState() << '"';
+
+    builder << ", ";
+    builder << R"("marketStateSinceNs": )";
+    builder << +writer.marketStateSinceNs();
+
+    builder << ", ";
+    builder << R"("marketHeardNs": )";
+    builder << +writer.marketHeardNs();
 
     builder << '}';
 

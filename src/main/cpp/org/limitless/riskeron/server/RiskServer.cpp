@@ -95,6 +95,41 @@ TradingStatus statusOf(const sbe::AccountStatus::Value status)
     }
 }
 
+MarketState stateOf(const sbe::MarketState::Value state)
+{
+    switch (state)
+    {
+        case sbe::MarketState::OPEN:
+            return MarketState::Open;
+        case sbe::MarketState::HALTED:
+            return MarketState::Halted;
+        case sbe::MarketState::CLOSED:
+            return MarketState::Closed;
+        case sbe::MarketState::DISCONNECTED:
+            return MarketState::Disconnected;
+        default:
+            throw std::runtime_error("no market state");
+    }
+}
+
+sbe::MarketState::Value codeOf(const MarketState state)
+{
+    switch (state)
+    {
+        case MarketState::Open:
+            return sbe::MarketState::OPEN;
+        case MarketState::Unknown:
+            break;
+        case MarketState::Halted:
+            return sbe::MarketState::HALTED;
+        case MarketState::Closed:
+            return sbe::MarketState::CLOSED;
+        case MarketState::Disconnected:
+            return sbe::MarketState::DISCONNECTED;
+    }
+    return sbe::MarketState::UNKNOWN;
+}
+
 sbe::CheckDecision::Value codeOf(const Decision::Verdict verdict)
 {
     switch (verdict)
@@ -124,6 +159,13 @@ std::optional<std::uint64_t> orderIdOf(Message& message)
 {
     const std::uint64_t id = message.orderId();
     return id != Message::orderIdNullValue() ? std::optional(id) : std::nullopt;
+}
+
+template<typename Message>
+std::optional<std::uint32_t> marketIdOf(Message& message)
+{
+    const std::uint32_t id = message.marketId();
+    return id != Message::marketIdNullValue() ? std::optional(id) : std::nullopt;
 }
 
 // The null of an optional double is not a number.
@@ -191,7 +233,7 @@ bool RiskServer::apply(const LogMessage& message)
             const std::uint32_t id = body.instrumentId();
             const ListedInstrument listed{ typeOf(body.kind()), body.underlyingId(), body.strike(), body.multiplier(),
                                            body.expiryNs() };
-            if (!m_state.onInstrument(seqNo, id, listed))
+            if (!m_state.onInstrument(seqNo, id, listed, marketIdOf(body)))
             {
                 return false;
             }
@@ -206,6 +248,10 @@ bool RiskServer::apply(const LogMessage& message)
             {
                 return false;
             }
+            if (const auto marketId = marketIdOf(body))
+            {
+                m_state.onPriceFrom(*marketId, message.clusterTimeNs);
+            }
             updateBook([&](ScenarioBook& book) { book.setMarket(id, market, seqNo); });
             return true;
         }
@@ -217,7 +263,21 @@ bool RiskServer::apply(const LogMessage& message)
             {
                 return false;
             }
+            if (const auto marketId = m_state.markets().marketOf(id))
+            {
+                m_state.onPriceFrom(*marketId, message.clusterTimeNs);
+            }
             updateBook([&](ScenarioBook& book) { book.setFuturePrice(id, price); });
+            return true;
+        }
+        case sbe::MarketStateChange::sbeTemplateId(): {
+            auto body = decoder.decode<sbe::MarketStateChange>();
+            const std::uint32_t underlyingId = body.underlyingId();
+            m_state.onMarketState(body.marketId(),
+                                  underlyingId != sbe::MarketStateChange::underlyingIdNullValue()
+                                      ? std::optional(underlyingId)
+                                      : std::nullopt,
+                                  stateOf(body.state()), body.eventTimeNs(), message.clusterTimeNs);
             return true;
         }
         case sbe::ScenarioSet::sbeTemplateId(): {
@@ -575,6 +635,7 @@ int RiskServer::answerQuery()
             }
         });
     }
+    const auto market = m_state.marketOf(subject);
     const auto message = encoded<sbe::RiskQueryReply>([&](sbe::RiskQueryReply& reply) {
         reply.querySeqNo(seqNo)
             .correlationId(query.correlationId)
@@ -582,7 +643,9 @@ int RiskServer::answerQuery()
             .valuationTimeNs(query.valuationTimeNs)
             .accountId(subject.accountId)
             .scope(scopeOf(subject))
-            .status(statusOf(query.status));
+            .status(statusOf(query.status))
+            .marketState(codeOf(market.state))
+            .marketHeardNs(market.heardNs.value_or(sbe::RiskQueryReply::marketHeardNsNullValue()));
         putRisk(reply, query.risk);
     });
     if (!m_publisher.reply(query.requester, message))
@@ -607,6 +670,7 @@ int RiskServer::answerCheck()
     {
         return 0;
     }
+    const auto market = m_state.marketOf(check.instrumentId);
     const auto message = encoded<sbe::TradeCheckReply>([&](sbe::TradeCheckReply& reply) {
         reply.checkSeqNo(seqNo)
             .correlationId(check.correlationId)
@@ -626,6 +690,9 @@ int RiskServer::answerCheck()
             .decidingAccountId(decision.subject.accountId)
             .decidingRisk(decision.breach ? decision.breach->risk : sbe::TradeCheckReply::decidingRiskNullValue())
             .decidingLimit(decision.breach ? decision.breach->limit : sbe::TradeCheckReply::decidingLimitNullValue());
+        reply.marketState(codeOf(market.state))
+            .marketStateSinceNs(market.sinceNs.value_or(sbe::TradeCheckReply::marketStateSinceNsNullValue()))
+            .marketHeardNs(market.heardNs.value_or(sbe::TradeCheckReply::marketHeardNsNullValue()));
         putExposure(reply, answer->impact.trade);
     });
     if (!m_publisher.reply(check.requester, message))
