@@ -40,6 +40,11 @@ struct Holder
  * Profits are added up as whole numbers of UNIT. That makes taking something out as exact as adding it, so the sums are
  * those of a book made anew, however many changes there were and in whatever order.
  *
+ * Small moves of the market can be left out. They are measured from the prices last used, so that they cannot add up
+ * unseen. What an instrument is then off by is limited too, for an option because its delta lies between 0 and 1: in no
+ * scenario is the profit of one wrong by more than about the limit times the price of the underlying, and that of a
+ * stock by more than the limit times the profit itself. This holds however close an option is to its expiry.
+ *
  * It is for one scenario set. Not thread-safe.
  */
 class ScenarioBook
@@ -52,19 +57,27 @@ class ScenarioBook
      *
      * @param pricer        of the scenarios, not null
      * @param underlyingIds in the order of the scenarios
+     * @param priceLimit    the relative move of a price from which it counts, such as 0.0005; 0 for every one
      */
     ScenarioBook(std::shared_ptr<const ScenarioPricer> pricer, const std::vector<std::uint32_t>& underlyingIds,
-                 std::int64_t valuationTimeNs);
+                 std::int64_t valuationTimeNs, double priceLimit = 0.0);
 
     // Changes. An instrument or a market may come after what refers to it.
 
     void setInstrument(std::uint32_t instrumentId, const ListedInstrument& listed);
 
-    /** Prices the instruments of the underlying that are held or have orders. */
+    /**
+     * Prices the instruments of the underlying that are held or have orders, if it has moved by more than the limit.
+     * For options a change of volatility counts as the move of the price that can do as much, and one of the rate or
+     * the dividend yield always counts.
+     */
     void setMarket(std::uint32_t underlyingId, const UnderlyingMarket& market);
 
     /** Prices all options that are held or have orders. */
     void setValuationTime(std::int64_t valuationTimeNs);
+
+    /** Takes in the moves that were left out. The book is then the one that it would be without a limit. */
+    void refresh();
 
     /** @param quantity the whole position, not the change */
     void setPosition(std::uint32_t accountId, std::uint32_t instrumentId, std::int64_t quantity);
@@ -130,24 +143,30 @@ class ScenarioBook
     {
         std::optional<ListedInstrument> listed;
         std::map<Holder, Amounts> amounts;
-        UnitPnl unit;         // without values if it cannot be priced, or nobody has it
-        double largest = 0.0; // profit or loss of one in any scenario, in units
+        UnitPnl unit;              // without values if it cannot be priced, or nobody has it
+        UnderlyingMarket used;     // that unit is of
+        bool isScalable = false;   // with another price it is only the scale of unit that differs
+        double largestValue = 0.0; // of unit, without its sign
+        double largest = 0.0;      // profit or loss of one in any scenario, in units
     };
 
-    // What one makes in each scenario, or by how much that changes, whole and by sign. Wraps around as a sum does.
+    // What one makes in each scenario, or by how much that changes. Wraps around as a sum does.
     struct Units
     {
         std::vector<std::uint64_t> all;
-        std::vector<std::uint64_t> losses;
-        std::vector<std::uint64_t> gains;
+        std::vector<std::uint64_t> losses; // 0 where it gains; only if there are orders
+        bool hasLosses = false;
     };
 
     void price(Priced& instrument) const;
+    [[nodiscard]] bool rescale(Priced& instrument) const;
+    [[nodiscard]] bool hasMoved(const Priced& instrument, const UnderlyingMarket& market, double limit) const;
+    [[nodiscard]] static bool hasOrders(const Priced& instrument);
     void reprice(Priced& instrument);
 
     // Adds what one makes, `times` 1 or -1, to m_units.
     void addUnits(const Priced& instrument, std::uint64_t times);
-    void clearUnits();
+    void clearUnits(bool withLosses);
 
     // Needs the instrument's units in m_units.
     void change(Priced& instrument, const Holder& holder, const Amounts& by);
@@ -160,6 +179,7 @@ class ScenarioBook
 
     std::shared_ptr<const ScenarioPricer> m_pricer;
     std::int64_t m_valuationTimeNs;
+    double m_priceLimit;
     std::map<std::uint32_t, std::uint32_t> m_underlyings; // index in the scenarios, by id
     std::map<std::uint32_t, UnderlyingMarket> m_market;
     std::map<std::uint32_t, Priced> m_instruments;

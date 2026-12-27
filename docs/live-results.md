@@ -1,7 +1,7 @@
 # Live results
 
-A plan for keeping the risk up to date by what changes, instead of computing everything once per interval. Only step 1 is
-built, and the server does not use it yet.
+A plan for keeping the risk up to date by what changes, instead of computing everything once per interval. The steps
+marked below are built, and the server does not use them yet.
 
 ## Why
 
@@ -18,7 +18,8 @@ use prices of a moment ago.
 - **Sums are whole numbers** of 0.000001 of the currency, so that taking out is as exact as putting in. No rounding builds
   up, and the order of changes does not matter.
 - **Small moves are skipped:** below about 0.05 %, measured from the price last used and not from the last one received.
-  Options need a tighter limit near expiry. It can follow from the largest error of delta that is allowed.
+  Delta lies between 0 and 1, so an option is wrong by no more than about that share of the underlying's price in any
+  scenario, however close its expiry. A change of volatility counts as the move of the price that can do as much.
 - **Stocks and futures** move in proportion to their price and need no pricing, only another scale.
 - **Options also age,** so they are repriced now and then without a new price.
 - **The last price stays good** however old it is. Whether silence is normal follows from the market being open or closed,
@@ -32,7 +33,8 @@ use prices of a moment ago.
 
 1. `ScenarioBook`: the kept results, without a limit for small moves. Its test makes a book anew after any changes and
    expects the same to the last digit. **Built.**
-2. The limit for small moves, with stocks scaled and not priced. Then futures as a type of instrument.
+2. The limit for small moves, with stocks scaled and not priced. `refresh()` takes in what was left out. **Built.** Then
+   futures as a type of instrument.
 3. Trade checks use it, in place of `TradeChecker` and its preparation.
 4. Pricing on worker threads, with many options of one underlying shared out.
 5. Runs and queries read it. Then followers keep one.
@@ -44,8 +46,9 @@ each, on one thread, in microseconds:
 
 | Change | p50 | p99 | p99.9 |
 |---|---|---|---|
-| A fill | 19 | 22 | 43 |
-| An order opened or closed | 20 | 27 | 36 |
-| A price, of a stock and its 9 options | 756 | 1,519 | 1,583 |
+| A fill | 15 | 22 | 61 |
+| An order opened or closed | 18 | 27 | 36 |
+| A price of a stock with 9 options, taken in at once | 661 | 1,340 | 1,406 |
+| The same with a limit of 0.05 %, moves of up to 0.02 % | 0.3 | 836 | 1,235 |
 
-All options at a new time take 85 ms.
+With the limit such a price takes 30 on average, against 682. All options at a new time take 84 ms.

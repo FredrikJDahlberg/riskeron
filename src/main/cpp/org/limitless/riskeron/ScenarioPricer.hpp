@@ -35,6 +35,9 @@ class ScenarioPricer
         return m_scenarioCount;
     }
 
+    /** The scale of price(). For the underlying itself it is all that depends on the market. */
+    [[nodiscard]] static double scaleOf(const Instrument& instrument, const UnderlyingMarket& market);
+
     /**
      * @param instrument one that would pass validate()
      * @param market     of its underlying

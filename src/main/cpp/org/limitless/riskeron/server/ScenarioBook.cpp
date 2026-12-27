@@ -36,9 +36,11 @@ bool ScenarioBook::Sum::isUsable() const
 }
 
 ScenarioBook::ScenarioBook(std::shared_ptr<const ScenarioPricer> pricer,
-                           const std::vector<std::uint32_t>& underlyingIds, const std::int64_t valuationTimeNs) :
+                           const std::vector<std::uint32_t>& underlyingIds, const std::int64_t valuationTimeNs,
+                           const double priceLimit) :
   m_pricer(std::move(pricer)),
-  m_valuationTimeNs(valuationTimeNs)
+  m_valuationTimeNs(valuationTimeNs),
+  m_priceLimit(priceLimit)
 {
     for (const std::uint32_t id : underlyingIds)
     {
@@ -59,6 +61,7 @@ void ScenarioBook::setInstrument(const std::uint32_t instrumentId, const ListedI
     }
     m_listedOn[listed.underlyingId].insert(instrumentId);
     instrument.listed = listed;
+    instrument.isScalable = false; // its underlying may be another
     reprice(instrument);
 }
 
@@ -69,7 +72,10 @@ void ScenarioBook::setMarket(const std::uint32_t underlyingId, const UnderlyingM
     {
         for (const std::uint32_t instrumentId : found->second)
         {
-            reprice(m_instruments.at(instrumentId));
+            if (auto& instrument = m_instruments.at(instrumentId); hasMoved(instrument, market, m_priceLimit))
+            {
+                reprice(instrument);
+            }
         }
     }
 }
@@ -88,6 +94,50 @@ void ScenarioBook::setValuationTime(const std::int64_t valuationTimeNs)
             reprice(instrument);
         }
     }
+}
+
+void ScenarioBook::refresh()
+{
+    for (auto& [id, instrument] : m_instruments)
+    {
+        if (!instrument.listed)
+        {
+            continue;
+        }
+        const auto market = m_market.find(instrument.listed->underlyingId);
+        if (market != m_market.end() && hasMoved(instrument, market->second, 0.0))
+        {
+            reprice(instrument);
+        }
+    }
+}
+
+bool ScenarioBook::hasMoved(const Priced& instrument, const UnderlyingMarket& market, const double limit) const
+{
+    if (instrument.unit.values.empty())
+    {
+        return true; // it may have a price now
+    }
+    const auto& used = instrument.used;
+    double move = std::abs(market.spot - used.spot) / used.spot;
+    if (instrument.listed->type == InstrumentType::Underlying)
+    {
+        return move > limit;
+    }
+    if (market.rate != used.rate || market.dividendYield != used.dividendYield)
+    {
+        return true;
+    }
+    // No option gains or loses more with volatility than 0.4 * spot * sqrt(time) for each unit of it.
+    const double years = std::max(instrumentOf(*instrument.listed, 0, m_valuationTimeNs).expiryYears, 0.0);
+    move += 0.4 * std::sqrt(years) * std::abs(market.volatility - used.volatility);
+    return move > limit;
+}
+
+bool ScenarioBook::hasOrders(const Priced& instrument)
+{
+    return std::ranges::any_of(instrument.amounts,
+                               [](const auto& entry) { return entry.second.bought != 0 || entry.second.sold != 0; });
 }
 
 void ScenarioBook::setPosition(const std::uint32_t accountId, const std::uint32_t instrumentId,
@@ -130,7 +180,7 @@ void ScenarioBook::setAccounts(const Accounts& accounts)
         {
             auto& instrument = m_instruments.at(instrumentId);
             const Amounts own = amountsOf(accountId, instrumentId);
-            clearUnits();
+            clearUnits(own.bought != 0 || own.sold != 0);
             addUnits(instrument, 1);
             for (const auto& holder : old)
             {
@@ -247,7 +297,7 @@ void ScenarioBook::changeAccount(const std::uint32_t accountId, const std::uint3
     {
         price(instrument);
     }
-    clearUnits();
+    clearUnits(by.bought != 0 || by.sold != 0);
     addUnits(instrument, 1);
     change(instrument, { Holder::Kind::Account, accountId }, by);
     for (const auto& holder : holdersOver(accountId))
@@ -305,9 +355,12 @@ void ScenarioBook::reprice(Priced& instrument)
     {
         weigh(m_totals.at(holder), instrument, amounts, false);
     }
-    clearUnits();
+    clearUnits(hasOrders(instrument));
     addUnits(instrument, std::uint64_t{ 0 } - 1);
-    price(instrument);
+    if (!rescale(instrument))
+    {
+        price(instrument);
+    }
     addUnits(instrument, 1);
     for (const auto& [holder, amounts] : instrument.amounts)
     {
@@ -315,6 +368,25 @@ void ScenarioBook::reprice(Priced& instrument)
         weigh(totals, instrument, amounts, true);
         addPnl(totals, amounts);
     }
+}
+
+// A stock's returns are those of the scenarios, whatever its price. False if there is more to do.
+bool ScenarioBook::rescale(Priced& instrument) const
+{
+    if (instrument.unit.values.empty() || !instrument.isScalable)
+    {
+        return false;
+    }
+    const auto& market = m_market.at(instrument.listed->underlyingId);
+    const double scale = ScenarioPricer::scaleOf(instrumentOf(*instrument.listed, 0, m_valuationTimeNs), market);
+    if (!(scale / UNIT * instrument.largestValue <= LARGEST_SUM))
+    {
+        return false;
+    }
+    instrument.unit.scale = scale;
+    instrument.used = market;
+    instrument.largest = scale / UNIT * instrument.largestValue + 1.0;
+    return true;
 }
 
 void ScenarioBook::price(Priced& instrument) const
@@ -331,28 +403,32 @@ void ScenarioBook::price(Priced& instrument) const
     {
         return;
     }
-    auto unit =
-        m_pricer->price(instrumentOf(*instrument.listed, underlying->second, m_valuationTimeNs), market->second);
-    double largest = 0.0;
-    bool isFinite = true;
+    const auto listed = instrumentOf(*instrument.listed, underlying->second, m_valuationTimeNs);
+    auto unit = m_pricer->price(listed, market->second);
+    double largestValue = 0.0;
+    bool isFinite = std::isfinite(unit.scale);
     for (const float value : unit.values)
     {
-        const double size = std::abs(unit.scale / UNIT * static_cast<double>(value));
-        largest = std::max(largest, size);
-        isFinite = isFinite && std::isfinite(size);
+        largestValue = std::max(largestValue, std::abs(static_cast<double>(value)));
+        isFinite = isFinite && std::isfinite(value);
     }
-    if (isFinite && largest <= LARGEST_SUM)
+    if (isFinite && unit.scale / UNIT * largestValue <= LARGEST_SUM)
     {
         instrument.unit = std::move(unit);
-        instrument.largest = largest + 1.0; // for the rounding
+        instrument.used = market->second;
+        instrument.isScalable = listed.type == InstrumentType::Underlying;
+        instrument.largestValue = largestValue;
+        instrument.largest = instrument.unit.scale / UNIT * largestValue + 1.0; // for the rounding
     }
 }
 
-void ScenarioBook::clearUnits()
+void ScenarioBook::clearUnits(const bool withLosses)
 {
-    for (auto* const units : { &m_units.all, &m_units.losses, &m_units.gains })
+    m_units.all.assign(m_pricer->scenarioCount(), 0);
+    m_units.hasLosses = withLosses;
+    if (withLosses)
     {
-        units->assign(m_pricer->scenarioCount(), 0);
+        m_units.losses.assign(m_pricer->scenarioCount(), 0);
     }
 }
 
@@ -360,12 +436,21 @@ void ScenarioBook::addUnits(const Priced& instrument, const std::uint64_t times)
 {
     const double size = instrument.unit.scale / UNIT;
     const auto& values = instrument.unit.values;
+    const auto profitIn = [&](const std::size_t scenario) {
+        return static_cast<std::int64_t>(std::llrint(size * static_cast<double>(values[scenario])));
+    };
+    std::uint64_t* const all = m_units.all.data();
     for (std::size_t scenario = 0; scenario < values.size(); ++scenario)
     {
-        const auto profit = static_cast<std::int64_t>(std::llrint(size * static_cast<double>(values[scenario])));
-        m_units.all[scenario] += times * static_cast<std::uint64_t>(profit);
-        m_units.losses[scenario] += times * static_cast<std::uint64_t>(std::min<std::int64_t>(profit, 0));
-        m_units.gains[scenario] += times * static_cast<std::uint64_t>(std::max<std::int64_t>(profit, 0));
+        all[scenario] += times * static_cast<std::uint64_t>(profitIn(scenario));
+    }
+    if (m_units.hasLosses)
+    {
+        std::uint64_t* const losses = m_units.losses.data();
+        for (std::size_t scenario = 0; scenario < values.size(); ++scenario)
+        {
+            losses[scenario] += times * static_cast<std::uint64_t>(std::min<std::int64_t>(profitIn(scenario), 0));
+        }
     }
 }
 
@@ -376,8 +461,12 @@ void ScenarioBook::addPnl(Totals& totals, const Amounts& amounts) const
         addTimes(totals.held.pnl, m_units.all, static_cast<std::uint64_t>(amounts.held));
         totals.tail.reset();
     }
-    addTimes(totals.worst.pnl, m_units.losses, static_cast<std::uint64_t>(amounts.bought));
-    addTimes(totals.worst.pnl, m_units.gains, static_cast<std::uint64_t>(-amounts.sold));
+    // What is bought loses with the losses, and what is sold with the gains, which are all less the losses.
+    if (amounts.bought != 0 || amounts.sold != 0)
+    {
+        addTimes(totals.worst.pnl, m_units.losses, static_cast<std::uint64_t>(amounts.bought + amounts.sold));
+        addTimes(totals.worst.pnl, m_units.all, static_cast<std::uint64_t>(-amounts.sold));
+    }
 }
 
 void ScenarioBook::weigh(Totals& totals, const Priced& instrument, const Amounts& amounts, const bool isAdded)

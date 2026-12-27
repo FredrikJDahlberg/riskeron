@@ -15,11 +15,16 @@ ScenarioPricer::ScenarioPricer(const ScenarioSet& scenarios) :
 
 ScenarioPricer::~ScenarioPricer() = default;
 
+double ScenarioPricer::scaleOf(const Instrument& instrument, const UnderlyingMarket& market)
+{
+    return detail::scaleOf({ 0, 0, 1 }, instrument, market);
+}
+
 UnitPnl ScenarioPricer::price(const Instrument& instrument, const UnderlyingMarket& market) const
 {
     const std::size_t offset = instrument.underlying * m_scenarioCount;
     const float* const spotReturn = m_shocks->spotReturn.data() + offset;
-    UnitPnl unit{ detail::scaleOf({ 0, 0, 1 }, instrument, market), {} };
+    UnitPnl unit{ scaleOf(instrument, market), {} };
     if (instrument.type == InstrumentType::Underlying)
     {
         unit.values.assign(spotReturn, spotReturn + m_scenarioCount);

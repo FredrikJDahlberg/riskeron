@@ -35,9 +35,9 @@ class ScenarioBookTest : public testing::Test
         std::int64_t timeNs = 0;
     };
 
-    ScenarioBook emptyBook(const std::int64_t timeNs = 0) const
+    ScenarioBook emptyBook(const std::int64_t timeNs = 0, const double priceLimit = 0.0) const
     {
-        return { m_pricer, m_underlyingIds, timeNs };
+        return { m_pricer, m_underlyingIds, timeNs, priceLimit };
     }
 
     // Everything once, and in another order than it came in.
@@ -119,7 +119,8 @@ TEST_F(ScenarioBookTest, EqualsABookMadeAnewAfterAnyChanges)
     {
         SCOPED_TRACE(round);
         Inputs inputs;
-        auto book = emptyBook();
+        // Every other book leaves out small moves, and has to take them in when told to.
+        auto book = emptyBook(0, round % 2 == 0 ? 0.0 : 0.2);
         for (int step = 1; step <= 300; ++step)
         {
             const Key key{ 1 + next(6), 1 + next(10) };
@@ -138,7 +139,8 @@ TEST_F(ScenarioBookTest, EqualsABookMadeAnewAfterAnyChanges)
                 case 2:
                 case 3: {
                     const std::uint32_t id = 5 + next(3);
-                    const UnderlyingMarket market{ 50.0 + next(1'000) * 0.1, 0.1 + next(30) * 0.01, 0.03, 0.01 };
+                    const UnderlyingMarket market{ 50.0 + next(4) * 20.0, 0.1 + next(30) * 0.01, 0.01 * next(3),
+                                                   0.01 * next(2) };
                     inputs.market[id] = market;
                     book.setMarket(id, market);
                     break;
@@ -183,6 +185,7 @@ TEST_F(ScenarioBookTest, EqualsABookMadeAnewAfterAnyChanges)
             if (step % 20 == 0)
             {
                 auto expected = bookOf(inputs);
+                book.refresh();
                 ASSERT_NO_FATAL_FAILURE(expectEqual(book, expected)) << "step " << step;
                 for (const auto& holder : book.holders())
                 {
@@ -276,6 +279,116 @@ TEST_F(ScenarioBookTest, OrdersCountOnlyWhereTheyLose)
         ASSERT_LE(worst[i], 0.0);
     }
     EXPECT_EQ(book.tailOf(BOOK)->valueAtRisk99, 0.0) << "nothing is held";
+}
+
+// In every scenario, for options of all kinds down to an hour before their expiry.
+TEST_F(ScenarioBookTest, LeavingOutSmallMovesIsWrongByNoMoreThanTheLimit)
+{
+    constexpr double LIMIT = 0.0005;
+    constexpr std::int64_t HOUR = DAY / 24;
+    auto inputs = someInputs();
+    inputs.instruments.clear();
+    std::uint32_t id = 0;
+    for (const auto type : { InstrumentType::Underlying, InstrumentType::Call, InstrumentType::Put })
+    {
+        for (const double strike : { 40.0, 49.5, 50.0, 50.5, 60.0 })
+        {
+            for (const std::int64_t expiryNs : { -HOUR, HOUR, DAY, 30 * DAY, 700 * DAY })
+            {
+                inputs.instruments[++id] = { type, 6, strike, 10.0, expiryNs };
+            }
+        }
+    }
+    auto book = emptyBook(0, LIMIT);
+    book.setMarket(6, inputs.market.at(6));
+    for (const auto& [instrumentId, listed] : inputs.instruments)
+    {
+        book.setInstrument(instrumentId, listed);
+        // An account for each, with an order the other way.
+        inputs.positions[{ instrumentId, instrumentId }] = 1;
+        inputs.open[{ instrumentId, instrumentId }] = { 0, 1 };
+        book.setPosition(instrumentId, instrumentId, 1);
+        book.setOpenOrders(instrumentId, instrumentId, { 0, 1 });
+    }
+
+    std::uint64_t random = 5;
+    const auto next = [&] {
+        random = random * 6'364'136'223'846'793'005 + 1'442'695'040'888'963'407;
+        return static_cast<double>(random >> 33) / static_cast<double>(std::uint64_t{ 1 } << 31) - 0.5;
+    };
+    std::size_t leftOut = 0;
+    auto& market = inputs.market.at(6);
+    for (int step = 0; step < 60; ++step)
+    {
+        // For a while only the volatility moves, or the prices that the spot has made due would hide what it does.
+        market.spot *= step < 30 ? 1.0 + 0.8 * LIMIT * next() : 1.0;
+        market.volatility += 0.002 * next();
+        book.setMarket(6, market);
+        const auto expected = bookOf(inputs);
+        for (const auto& [instrumentId, listed] : inputs.instruments)
+        {
+            const Holder holder{ Kind::Account, instrumentId };
+            const auto held = *book.heldPnl(holder);
+            const auto heldNow = *expected.heldPnl(holder);
+            const auto worst = *book.worstOrderPnl(holder);
+            const auto worstNow = *expected.worstOrderPnl(holder);
+            leftOut += held != heldNow ? 1 : 0;
+            for (std::size_t i = 0; i < held.size(); ++i)
+            {
+                const double shocked = std::exp(m_scenarios->spotLogReturn(0)[i]);
+                const double factor = listed.type == InstrumentType::Underlying
+                                          ? std::abs(shocked - 1.0)
+                                          : std::max(1.0, shocked * std::max(1.0, m_scenarios->volatilityFactor(0)[i]));
+                // The move is of the price before, and the kernel's rounding comes to 1e-6 of the price for each side.
+                const double most = 10.0 * market.spot * (1.001 * LIMIT * factor + 2e-6);
+                ASSERT_LE(std::abs(held[i] - heldNow[i]), most) << "instrument " << instrumentId << " step " << step;
+                ASSERT_LE(std::abs(worst[i] - worstNow[i]), most) << "instrument " << instrumentId;
+            }
+        }
+    }
+    EXPECT_GT(leftOut, 1'000u);
+}
+
+// Many small moves are a large one.
+TEST_F(ScenarioBookTest, SmallMovesCannotAddUpUnseen)
+{
+    auto inputs = someInputs();
+    inputs.positions = { { { 1, 1 }, 10 } };
+    auto book = emptyBook(0, 0.001);
+    book.setMarket(5, inputs.market.at(5));
+    book.setInstrument(1, inputs.instruments.at(1));
+    book.setPosition(1, 1, 10);
+    const double before = book.tailOf(BOOK)->valueAtRisk99;
+    book.setMarket(5, { 100.09, 0.2, 0.03, 0.0 });
+    EXPECT_EQ(book.tailOf(BOOK)->valueAtRisk99, before);
+    book.setMarket(5, { 100.11, 0.2, 0.03, 0.0 });
+    EXPECT_NEAR(book.tailOf(BOOK)->valueAtRisk99, 1.0011 * before, 1e-5 * before);
+    // What is new to the book has the present price at once.
+    book.setMarket(5, { 100.15, 0.2, 0.03, 0.0 });
+    book.setInstrument(9, inputs.instruments.at(1));
+    book.setPosition(2, 9, 10);
+    EXPECT_NEAR(book.tailOf({ Kind::Account, 2 })->valueAtRisk99, 1.0015 * before, 1e-5 * before);
+    EXPECT_NEAR(book.tailOf({ Kind::Account, 1 })->valueAtRisk99, 1.0011 * before, 1e-5 * before);
+}
+
+TEST_F(ScenarioBookTest, ARateOrAYieldAlwaysCountsForOptions)
+{
+    auto inputs = someInputs();
+    for (const UnderlyingMarket& market : { UnderlyingMarket{ 50.0, 0.3, 0.0301, 0.01 }, { 50.0, 0.3, 0.03, 0.0101 } })
+    {
+        auto book = emptyBook(0, 0.5);
+        book.setMarket(6, inputs.market.at(6));
+        for (const std::uint32_t id : { 2u, 3u })
+        {
+            book.setInstrument(id, inputs.instruments.at(id));
+            book.setPosition(id, id, 1);
+        }
+        const auto stock = book.heldPnl({ Kind::Account, 2 });
+        const auto option = book.heldPnl({ Kind::Account, 3 });
+        book.setMarket(6, market);
+        EXPECT_EQ(book.heldPnl({ Kind::Account, 2 }), stock);
+        EXPECT_NE(book.heldPnl({ Kind::Account, 3 }), option);
+    }
 }
 
 TEST_F(ScenarioBookTest, HasNoFiguresOnlyForThoseWhoHaveWhatCannotBePriced)
