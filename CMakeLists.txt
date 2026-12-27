@@ -94,6 +94,7 @@ add_library(riskeron_server_core STATIC
         ${MAIN_PATH}/server/RiskServer.cpp
         ${MAIN_PATH}/server/RiskState.cpp
         ${MAIN_PATH}/server/RiskWorker.cpp
+        ${MAIN_PATH}/server/ScenarioBook.cpp
         ${MAIN_PATH}/server/SyntheticFeed.cpp
         ${MAIN_PATH}/server/TradeChecker.cpp)
 target_link_libraries(riskeron_server_core PUBLIC riskeron)
@@ -140,6 +141,7 @@ if(RISKERON_BUILD_TESTS)
             ${TEST_PATH}/server/OpenOrdersTest.cpp
             ${TEST_PATH}/server/RiskServerTest.cpp
             ${TEST_PATH}/server/RiskStateTest.cpp
+            ${TEST_PATH}/server/ScenarioBookTest.cpp
             ${TEST_PATH}/server/TradeCheckerTest.cpp)
     target_link_libraries(riskeron_tests PRIVATE riskeron_server_core GTest::gtest_main)
     # GoogleTest's own headers warn with recent versions of Clang.

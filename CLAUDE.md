@@ -53,6 +53,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   makes up for what was sequenced since: fills, definitions of instruments and of accounts. Whatever else a group comes to
   depend on has to be made up for there too, also after a failover and a restore;
   `WhatChangesWhileTheWorkerComputesCounts` checks it.
+- `ScenarioBook` is the first step of [docs/live-results.md](docs/live-results.md); the server does not use it yet. Its
+  sums are whole numbers and have to stay exact: `EqualsABookMadeAnewAfterAnyChanges` compares them to the last digit.
+  What an account holds itself and what it holds with those below it are two sums (`Holder::Kind`).
 - Whatever changes `RiskInputs` goes through `RiskState::change()`, which copies them once a cut has them: the worker and
   the `TradeChecker` still read a cut's inputs after its run is complete.
 - The log has messages of earlier versions. When a message gets a new field, give `Decoder::requiredBlockLength` its

@@ -1,0 +1,51 @@
+# Live results
+
+A plan for keeping the risk up to date by what changes, instead of computing everything once per interval. Only step 1 is
+built, and the server does not use it yet.
+
+## Why
+
+A run revalues every position, also when one price has moved. Trade checks use the prices of the last run, and have to be
+prepared for anew with each. When the results are kept and only changed, the work follows what happens, and a check can
+use prices of a moment ago.
+
+## How
+
+- **Results** are kept in every scenario: per instrument for one of it, and summed per account, per group of accounts under
+  a limit, and for the book. What open orders could lose is summed apart.
+- **A price** reprices the instruments of its underlying, together, and moves the sums by the difference. **A fill** or an
+  order changes only its account and those above it.
+- **Sums are whole numbers** of 0.000001 of the currency, so that taking out is as exact as putting in. No rounding builds
+  up, and the order of changes does not matter.
+- **Small moves are skipped:** below about 0.05 %, measured from the price last used and not from the last one received.
+  Options need a tighter limit near expiry. It can follow from the largest error of delta that is allowed.
+- **Stocks and futures** move in proportion to their price and need no pricing, only another scale.
+- **Options also age,** so they are repriced now and then without a new price.
+- **The last price stays good** however old it is. Whether silence is normal follows from the market being open or closed,
+  and from the feed being connected, not from the age of a price.
+- **A run** is then the kept results at a point of the log, once the prices up to there are taken in and all options are
+  valued at one time. The full computation remains, to check against.
+- **It is not in the cluster's snapshot.** It follows from what is. Followers can keep their own, so that a new leader has
+  one at once.
+
+## Steps
+
+1. `ScenarioBook`: the kept results, without a limit for small moves. Its test makes a book anew after any changes and
+   expects the same to the last digit. **Built.**
+2. The limit for small moves, with stocks scaled and not priced. Then futures as a type of instrument.
+3. Trade checks use it, in place of `TradeChecker` and its preparation.
+4. Pricing on worker threads, with many options of one underlying shared out.
+5. Runs and queries read it. Then followers keep one.
+
+## Measured
+
+On an Apple M1 Pro with 10,000 scenarios, 1,000 instruments, and 50 accounts under one parent with about 95 positions
+each, on one thread, in microseconds:
+
+| Change | p50 | p99 | p99.9 |
+|---|---|---|---|
+| A fill | 19 | 22 | 43 |
+| An order opened or closed | 20 | 27 | 36 |
+| A price, of a stock and its 9 options | 756 | 1,519 | 1,583 |
+
+All options at a new time take 85 ms.
