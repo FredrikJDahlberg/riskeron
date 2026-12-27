@@ -141,7 +141,8 @@ class FakeCluster
         }
         else
         {
-            server.onMessage({ message.seqNo, message.sourceId, message.connectionId, 1, message.bytes });
+            server.onMessage(
+                { message.seqNo, message.sourceId, message.connectionId, 1, message.bytes, message.timeNs });
         }
     }
 
@@ -298,6 +299,8 @@ class RiskServerTest : public testing::Test
         std::int64_t cut;
         std::int64_t valuationTimeNs;
         AccountRisk risk;
+        sbe::MarketState::Value market;
+        std::int64_t marketHeardNs;
     };
 
     // By correlationId. Fails if a query has two.
@@ -309,7 +312,9 @@ class RiskServerTest : public testing::Test
                                    reply.cut(),
                                    reply.valuationTimeNs(),
                                    { { reply.valueAtRisk99(), reply.expectedShortfall975() },
-                                     { reply.value(), reply.delta(), reply.gamma(), reply.vega(), reply.theta() } } };
+                                     { reply.value(), reply.delta(), reply.gamma(), reply.vega(), reply.theta() } },
+                                   reply.marketState(),
+                                   reply.marketHeardNs() };
             EXPECT_TRUE(replies.emplace(reply.correlationId(), queried).second);
         });
         return replies;
@@ -353,6 +358,9 @@ class RiskServerTest : public testing::Test
         RiskSubject decider;
         double risk;
         double limit;
+        sbe::MarketState::Value market;
+        std::int64_t marketSinceNs;
+        std::int64_t marketHeardNs;
     };
 
     // By correlationId. Fails if a check has two.
@@ -372,7 +380,10 @@ class RiskServerTest : public testing::Test
                                    reply.decision(),
                                    { reply.decidingScope() == sbe::Scope::BOOK, reply.decidingAccountId() },
                                    reply.decidingRisk(),
-                                   reply.decidingLimit() };
+                                   reply.decidingLimit(),
+                                   reply.marketState(),
+                                   reply.marketStateSinceNs(),
+                                   reply.marketHeardNs() };
             EXPECT_TRUE(replies.emplace(reply.correlationId(), checked).second);
         });
         return replies;
@@ -495,10 +506,38 @@ class RiskServerTest : public testing::Test
 
     static void setSpot(FakeCluster& cluster, const std::uint32_t underlyingId, const double spot)
     {
+        cluster.sequence({ 0, FEED, -1, encoded<sbe::MarketData>([&](sbe::MarketData& message) {
+                               message.underlyingId(underlyingId)
+                                   .spot(spot)
+                                   .volatility(0.2)
+                                   .rate(0.0)
+                                   .dividendYield(0.0)
+                                   .marketId(sbe::MarketData::marketIdNullValue());
+                           }) });
+    }
+
+    static void setMarketState(FakeCluster& cluster, const std::uint32_t marketId, const sbe::MarketState::Value state,
+                               const std::int64_t eventTimeNs,
+                               const std::uint32_t underlyingId = sbe::MarketStateChange::underlyingIdNullValue())
+    {
         cluster.sequence(
-            { 0, FEED, -1, encoded<sbe::MarketData>([&](sbe::MarketData& message) {
-                  message.underlyingId(underlyingId).spot(spot).volatility(0.2).rate(0.0).dividendYield(0.0);
+            { 0, FEED, -1, encoded<sbe::MarketStateChange>([&](sbe::MarketStateChange& message) {
+                  message.marketId(marketId).state(state).eventTimeNs(eventTimeNs).underlyingId(underlyingId);
               }) });
+    }
+
+    // Defines instrument 900, a stock.
+    static void listStock(FakeCluster& cluster, const std::uint32_t underlyingId, const std::uint32_t marketId)
+    {
+        cluster.sequence({ 0, FEED, -1, encoded<sbe::InstrumentDefinition>([&](sbe::InstrumentDefinition& message) {
+                               message.instrumentId(900)
+                                   .underlyingId(underlyingId)
+                                   .strike(0.0)
+                                   .multiplier(1.0)
+                                   .expiryNs(0)
+                                   .kind(sbe::InstrumentKind::UNDERLYING)
+                                   .marketId(marketId);
+                           }) });
     }
 
     // What a run of these inputs with another position would give the account.
@@ -1605,6 +1644,173 @@ TEST_F(RiskServerTest, ReadsRepliesOfTheVersionBefore)
     cluster->sequence({ 0, FEED, 9, old });
     EXPECT_EQ(cluster->leader().skipped(), 2u);
     EXPECT_TRUE(cluster->leader().state().openChecks().empty());
+}
+
+// The feed's stocks are on market 1, its options and futures on market 2.
+TEST_F(RiskServerTest, AReplySaysWhatIsKnownOfTheMarket)
+{
+    constexpr auto NEVER = sbe::TradeCheckReply::marketHeardNsNullValue();
+    auto cluster = readyCluster();
+    cluster->heartbeat();
+    define(*cluster, 700, {}, {});
+    auto reply = checked(*cluster, 700, 1, 10);
+    EXPECT_EQ(reply.market, sbe::MarketState::OPEN);
+    EXPECT_EQ(reply.marketSinceNs, START);
+    EXPECT_EQ(reply.marketHeardNs, START);
+
+    cluster->heartbeat();
+    setMarketState(*cluster, 1, sbe::MarketState::HALTED, 77, 1);
+    reply = checked(*cluster, 700, 1, 10);
+    EXPECT_EQ(reply.market, sbe::MarketState::HALTED);
+    EXPECT_EQ(reply.marketSinceNs, 77);
+    EXPECT_EQ(reply.marketHeardNs, START + 2 * SECOND);
+    EXPECT_EQ(reply.decision, sbe::CheckDecision::ACCEPTED) << "that is for the client system to decide";
+    EXPECT_EQ(checked(*cluster, 700, 2, 10).market, sbe::MarketState::OPEN);
+
+    setMarketState(*cluster, 1, sbe::MarketState::DISCONNECTED, 88);
+    EXPECT_EQ(checked(*cluster, 700, 2, 10).market, sbe::MarketState::DISCONNECTED);
+    EXPECT_EQ(checked(*cluster, 700, 20, 1).market, sbe::MarketState::OPEN) << "a future";
+
+    listStock(*cluster, 1, 3);
+    reply = checked(*cluster, 700, 900, 10);
+    EXPECT_EQ(reply.market, sbe::MarketState::UNKNOWN);
+    EXPECT_EQ(reply.marketSinceNs, NEVER);
+    EXPECT_EQ(reply.marketHeardNs, NEVER);
+    reply = checked(*cluster, 700, 12'345, 10);
+    EXPECT_EQ(reply.status, sbe::CheckStatus::UNKNOWN_INSTRUMENT);
+    EXPECT_EQ(reply.market, sbe::MarketState::UNKNOWN);
+    cluster->expectEqualStates();
+}
+
+TEST_F(RiskServerTest, APriceShowsThatItsMarketIsHeard)
+{
+    auto cluster = readyCluster();
+    define(*cluster, 700, {}, {});
+    cluster->heartbeat();
+    cluster->sequence({ 0, FEED, -1, encoded<sbe::MarketData>([](sbe::MarketData& message) {
+                            message.underlyingId(2).spot(100.0).volatility(0.2).rate(0.0).dividendYield(0.0).marketId(
+                                1);
+                        }) });
+    EXPECT_EQ(checked(*cluster, 700, 1, 10).marketHeardNs, START + SECOND) << "whichever price";
+    EXPECT_EQ(checked(*cluster, 700, 20, 1).marketHeardNs, START) << "not the other market";
+    cluster->heartbeat();
+    setSpot(*cluster, 2, 101.0); // from no market
+    cluster->sequence({ 0, FEED, -1, encoded<sbe::FuturePrice>([](sbe::FuturePrice& message) {
+                            message.price(100.0).instrumentId(20);
+                        }) });
+    EXPECT_EQ(checked(*cluster, 700, 1, 10).marketHeardNs, START + SECOND);
+    EXPECT_EQ(checked(*cluster, 700, 20, 1).marketHeardNs, START + 2 * SECOND);
+}
+
+TEST_F(RiskServerTest, AQueryGetsTheLeastOpenMarketOfWhatIsHeld)
+{
+    constexpr auto NEVER = sbe::RiskQueryReply::marketHeardNsNullValue();
+    auto cluster = readyCluster();
+    std::uint64_t id = 0;
+    const auto asked = [&](const std::uint32_t accountId, const sbe::Scope::Value scope = sbe::Scope::ACCOUNT) {
+        query(*cluster, ++id, accountId, scope);
+        cluster->settle();
+        return queryReplies(*cluster).at(id);
+    };
+    EXPECT_EQ(asked(700).market, sbe::MarketState::UNKNOWN) << "holds nothing";
+    EXPECT_EQ(asked(700).marketHeardNs, NEVER);
+    fill(*cluster, 700, 1, 10);
+    fill(*cluster, 700, 20, 1);
+    EXPECT_EQ(asked(700).market, sbe::MarketState::OPEN);
+
+    cluster->heartbeat();
+    setMarketState(*cluster, 2, sbe::MarketState::CLOSED, 5);
+    auto reply = asked(700);
+    EXPECT_EQ(reply.market, sbe::MarketState::CLOSED);
+    EXPECT_EQ(reply.marketHeardNs, START) << "market 1 was not heard since";
+    EXPECT_EQ(asked(0, sbe::Scope::BOOK).market, sbe::MarketState::CLOSED);
+    fill(*cluster, 700, 20, -1);
+    EXPECT_EQ(asked(700).market, sbe::MarketState::OPEN) << "no longer held";
+
+    listStock(*cluster, 1, 3); // of which nothing is known
+    fill(*cluster, 701, 900, 1);
+    fill(*cluster, 701, 1, 1);
+    reply = asked(701);
+    EXPECT_EQ(reply.market, sbe::MarketState::UNKNOWN);
+    EXPECT_EQ(reply.marketHeardNs, NEVER);
+    reply = asked(0, sbe::Scope::BOOK);
+    EXPECT_EQ(reply.market, sbe::MarketState::CLOSED);
+    EXPECT_EQ(reply.marketHeardNs, NEVER);
+}
+
+TEST_F(RiskServerTest, AMarketStateMakesNoRunDueAndSurvivesAFailover)
+{
+    auto cluster = readyCluster();
+    cluster->heartbeat();
+    cluster->settle();
+    const auto runs = cluster->completedRuns().size();
+    setMarketState(*cluster, 1, sbe::MarketState::CLOSED, 5);
+    cluster->heartbeat();
+    cluster->failOver();
+    cluster->settle();
+    EXPECT_EQ(cluster->completedRuns().size(), runs);
+    EXPECT_EQ(checked(*cluster, 1'002, 1, 10).market, sbe::MarketState::CLOSED);
+}
+
+TEST_F(RiskServerTest, SkipsMalformedMarketStates)
+{
+    auto cluster = readyCluster();
+    const auto before = cluster->leader().state().serialize();
+    setMarketState(*cluster, 1, sbe::MarketState::UNKNOWN, 5);
+    setMarketState(*cluster, 1, sbe::MarketState::NULL_VALUE, 5);
+    const auto whole = encoded<sbe::MarketStateChange>([](sbe::MarketStateChange& message) {
+        message.marketId(1).state(sbe::MarketState::CLOSED).eventTimeNs(5).underlyingId(1);
+    });
+    for (std::size_t length = 1; length < whole.size(); ++length)
+    {
+        cluster->sequence({ 0, FEED, -1, { whole.begin(), whole.begin() + static_cast<std::ptrdiff_t>(length) } });
+    }
+    EXPECT_EQ(cluster->leader().skipped(), 2 + whole.size() - 1);
+    EXPECT_TRUE(cluster->leader().state().serialize() == before);
+}
+
+TEST_F(RiskServerTest, ReadsDefinitionsPricesAndRepliesFromBeforeMarkets)
+{
+    auto cluster = readyCluster();
+    const auto old = [](std::vector<char> bytes, const std::size_t blockLength) {
+        sbe::MessageHeader(bytes.data(), bytes.size()).version(4).blockLength(static_cast<std::uint16_t>(blockLength));
+        bytes.resize(sbe::MessageHeader::encodedLength() + blockLength);
+        return bytes;
+    };
+    const auto defined = encoded<sbe::InstrumentDefinition>([](sbe::InstrumentDefinition& message) {
+        message.instrumentId(1).underlyingId(1).strike(0.0).multiplier(1.0).expiryNs(0).kind(
+            sbe::InstrumentKind::UNDERLYING);
+    });
+    const auto priced = encoded<sbe::MarketData>([](sbe::MarketData& message) {
+        message.underlyingId(1).spot(123.0).volatility(0.2).rate(0.0).dividendYield(0.0);
+    });
+    query(*cluster, 1, 1'001);
+    check(*cluster, 1, 1'001, 1, 1);
+    const auto& state = cluster->leader().state();
+    const auto answered = encoded<sbe::RiskQueryReply>(
+        [&](sbe::RiskQueryReply& message) { message.querySeqNo(state.openQueries().begin()->first); });
+    const auto decided = encoded<sbe::TradeCheckReply>([&](sbe::TradeCheckReply& message) {
+        message.checkSeqNo(state.openChecks().begin()->first).status(sbe::CheckStatus::OK);
+    });
+    const std::vector<std::pair<std::vector<char>, std::size_t>> messages{
+        { defined, 33 }, { priced, 36 }, { answered, 94 }, { decided, 143 }
+    };
+    for (const auto& [bytes, length] : messages)
+    {
+        cluster->sequence({ 0, FEED, 9, old(bytes, length - 1) });
+    }
+    EXPECT_EQ(cluster->leader().skipped(), 4u);
+    for (const auto& [bytes, length] : messages)
+    {
+        cluster->sequence({ 0, FEED, 9, old(bytes, length) });
+    }
+    EXPECT_EQ(cluster->leader().skipped(), 4u);
+    EXPECT_EQ(state.markets().marketOf(1), std::nullopt);
+    EXPECT_FALSE(state.markets().markets().contains(0)) << "a price from no market";
+    EXPECT_EQ(state.inputs().market.at(1).spot, 123.0);
+    EXPECT_TRUE(state.openQueries().empty());
+    EXPECT_TRUE(state.openChecks().empty());
+    EXPECT_EQ(Decoder(old(decided, 143)).decode<sbe::TradeCheckReply>().marketState(), sbe::MarketState::NULL_VALUE);
 }
 
 TEST_F(RiskServerTest, SkipsMalformedAccounts)

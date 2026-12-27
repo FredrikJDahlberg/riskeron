@@ -248,6 +248,28 @@ The first price of an underlying that is held already, and those of futures, are
 worker makes the figures anew at the present time, which delays a run that comes meanwhile by about 0.1 s. Trades are
 priced in single precision, as `FastCpuBackend` does, whichever backend the leader has.
 
+### Markets
+
+The server has no connection to a market. The client system that has one, such as an order management system with a
+gateway, sends a `MarketStateChange` when a market opens, closes or is halted, or when its gateway loses the market.
+
+- **What it does:** the replies to trade checks and queries say what is known of the market. It changes no figure and
+  rejects nothing: whether an order may be changed on a closed market is for the client system to decide.
+- **`DISCONNECTED`** is not `CLOSED`: the market may be trading while the prices here stand still. A market of which
+  nobody has said anything is `UNKNOWN`.
+- **Where an instrument is traded** is the `marketId` of its definition. An option can be on another market than its
+  stock.
+- **A halt of one underlying** is a `MarketStateChange` with its `underlyingId`, for what is traded on it on that
+  market. It holds until it is taken back with `OPEN`, also when the market closes and opens meanwhile. Halt it on each
+  market where that applies.
+- **If the client system stops,** nobody says `DISCONNECTED`. So `marketHeardNs` in the replies tells when the last
+  price or state came from the market. For this, `MarketData` names the market that its price is from. On a quiet market
+  the same state can be sent again now and then.
+- **A query** gets the least open state of all that the account or the book holds, and the time of the market that was
+  not heard for the longest.
+- **One sender for each market:** the newest message counts. With two gateways to one market, combine what they say
+  before sending it.
+
 ### Open orders
 
 - **To open an order** give its `TradeCheck` an `orderId` that no other open order has, whoever sent it. If the reply is

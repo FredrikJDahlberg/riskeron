@@ -9,7 +9,7 @@
 <sbe:messageSchema xmlns:sbe="http://fixprotocol.io/2016/sbe"
                    package="org.limitless.riskeron.sbe"
                    id="260"
-                   version="4"
+                   version="5"
                    semanticVersion="1.0"
                    description="Inputs and results of the risk engine"
                    byteOrder="littleEndian">
@@ -66,6 +66,14 @@
             <validValue name="EXPECTED_SHORTFALL_LIMIT">6</validValue>
             <validValue name="DUPLICATE_ORDER" description="An order with this id is open">7</validValue>
         </enum>
+        <enum name="MarketState" encodingType="uint8" sinceVersion="5">
+            <validValue name="UNKNOWN" description="Only in replies: nobody has said">0</validValue>
+            <validValue name="OPEN">1</validValue>
+            <validValue name="HALTED">2</validValue>
+            <validValue name="CLOSED">3</validValue>
+            <validValue name="DISCONNECTED"
+                        description="The client system has lost the market, which may be trading">4</validValue>
+        </enum>
     </types>
 
     <!-- Inputs. An unusable one is skipped by every replica alike. -->
@@ -79,6 +87,8 @@
         <field name="multiplier" id="4" type="double"/>
         <field name="expiryNs" id="5" type="int64"/>
         <field name="kind" id="6" type="InstrumentKind"/>
+        <field name="marketId" id="7" type="uint32" presence="optional" sinceVersion="5"
+               description="Where it is traded; null if that is not known"/>
     </sbe:message>
 
     <sbe:message name="MarketData" id="2">
@@ -87,6 +97,8 @@
         <field name="volatility" id="3" type="double"/>
         <field name="rate" id="4" type="double"/>
         <field name="dividendYield" id="5" type="double"/>
+        <field name="marketId" id="6" type="uint32" presence="optional" sinceVersion="5"
+               description="Where the price is from, which shows that this market is heard; null for none"/>
     </sbe:message>
 
     <!-- Defines the scenarios, and how often to run them. It replaces the set in use once its correlations, if any,
@@ -185,6 +197,11 @@
         <field name="accountId" id="12" type="uint32"/>
         <field name="scope" id="13" type="Scope"/>
         <field name="status" id="14" type="QueryStatus"/>
+        <field name="marketState" id="15" type="MarketState" sinceVersion="5"
+               description="The least open of all that is held, in the order OPEN, UNKNOWN, HALTED, CLOSED,
+                            DISCONNECTED; UNKNOWN if nothing is held"/>
+        <field name="marketHeardNs" id="16" type="int64" presence="optional" sinceVersion="5"
+               description="As in a TradeCheckReply, of the market not heard for the longest; null if one never was"/>
     </sbe:message>
 
     <!-- Asks what a trade would do to its account's risk. The trade is not made. An account without positions is one
@@ -233,6 +250,12 @@
                description="What the limited figure could become, with the open orders that would make it worse; null
                             unless a limit rejected the trade"/>
         <field name="decidingLimit" id="22" type="double" presence="optional" sinceVersion="3"/>
+        <field name="marketState" id="23" type="MarketState" sinceVersion="5"
+               description="Of the instrument, at the time of the reply. It decides nothing"/>
+        <field name="marketStateSinceNs" id="24" type="int64" presence="optional" sinceVersion="5"
+               description="The eventTimeNs of that state"/>
+        <field name="marketHeardNs" id="25" type="int64" presence="optional" sinceVersion="5"
+               description="When the last price or state from the instrument's market was sequenced"/>
     </sbe:message>
 
     <!-- Defines an account, or redefines it. A limit is of the account together with every account below it, or of the
@@ -269,5 +292,17 @@
     <sbe:message name="FuturePrice" id="16" sinceVersion="4">
         <field name="price" id="1" type="double"/>
         <field name="instrumentId" id="2" type="uint32"/>
+    </sbe:message>
+
+    <!-- From the client system that is connected to the market, one for each market. It changes no figure and forbids no
+         trade. Without an underlyingId it is of the whole market. With one it is of what is traded there on that
+         underlying, for a halt: it holds until the next one with that underlyingId, whatever the market does meanwhile,
+         and OPEN takes it back. Of the two the less open one counts. The same state may be sent again to show that the
+         market is still heard. -->
+    <sbe:message name="MarketStateChange" id="17" sinceVersion="5">
+        <field name="eventTimeNs" id="1" type="int64" description="When it happened, by the market's clock"/>
+        <field name="marketId" id="2" type="uint32"/>
+        <field name="underlyingId" id="3" type="uint32" presence="optional" description="Null for the whole market"/>
+        <field name="state" id="4" type="MarketState"/>
     </sbe:message>
 </sbe:messageSchema>

@@ -115,16 +115,12 @@ class Feed final : public seqeron::app::SnapshotListener
             return;
         }
         const Decoder decoder({ payload.payload(), payload.payloadLength() });
+        if (payload.sourceId() == SOURCE_ID && SyntheticFeed::isOfFeed(decoder.templateId()))
+        {
+            ++m_onLog;
+        }
         switch (decoder.templateId())
         {
-            case sbe::InstrumentDefinition::sbeTemplateId():
-            case sbe::MarketData::sbeTemplateId():
-            case sbe::ScenarioSet::sbeTemplateId():
-            case sbe::ScenarioCorrelation::sbeTemplateId():
-            case sbe::AccountDefinition::sbeTemplateId():
-            case sbe::Fill::sbeTemplateId():
-                m_onLog += payload.sourceId() == SOURCE_ID ? 1 : 0;
-                break;
             case sbe::RiskRunStarted::sbeTemplateId():
                 m_valuationTimeNs = decoder.decode<sbe::RiskRunStarted>().valuationTimeNs();
                 break;
@@ -354,11 +350,13 @@ class Feed final : public seqeron::app::SnapshotListener
         }
         if (reply.status() == sbe::CheckStatus::OK)
         {
-            std::printf(
-                "check cut=%lld account=%u instrument=%u quantity=%lld VaR %.2f -> %.2f %s, answered in %.1f ms\n",
-                static_cast<long long>(reply.cut()), reply.accountId(), reply.instrumentId(),
-                static_cast<long long>(reply.quantity()), reply.valueAtRisk99Before(), reply.valueAtRisk99After(),
-                sbe::CheckDecision::c_str(reply.decision()), *latencyMs);
+            std::printf("check cut=%lld account=%u instrument=%u quantity=%lld VaR %.2f -> %.2f %s, market %s, "
+                        "answered in %.1f "
+                        "ms\n",
+                        static_cast<long long>(reply.cut()), reply.accountId(), reply.instrumentId(),
+                        static_cast<long long>(reply.quantity()), reply.valueAtRisk99Before(),
+                        reply.valueAtRisk99After(), sbe::CheckDecision::c_str(reply.decision()),
+                        sbe::MarketState::c_str(reply.marketState()), *latencyMs);
         }
         else
         {

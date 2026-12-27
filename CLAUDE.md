@@ -42,6 +42,13 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   Nothing of it may get into `RiskState`: each replica's is of another time.
 - `Accounts` (limits, parents, statuses) is part of `RiskState` but not of `RiskInputs`: it changes no figure, so it makes
   no cut due. A trade check is decided by what it says when the leader replies.
+- `Markets` (states, and where instruments are traded) is part of `RiskState` and not of `RiskInputs` either. It is
+  passed on with the replies and must not change a figure or a decision. Its times are those of the messages on the log
+  (`LogMessage::clusterTimeNs`), never of a clock. `RiskState` counts the positions in each part of a market
+  (`m_heldIn`), because looking them all up took a query of the book over 1 ms; whatever changes a position or where an
+  instrument is traded has to keep that up. `TheBooksMarketIsTheLeastOpenOfItsAccounts` checks it.
+- A new kind of message from `SyntheticFeed` goes into `isOfFeed()`, or a feed that restarts goes on at the wrong
+  message.
 - `OpenOrders` is part of `RiskState` too, and not of `RiskInputs`. An order is opened by the sequenced reply that accepts
   its check, not by the leader's decision. Until then the leader counts it itself (`RiskServer::acceptedOrders`).
 - An open order is only ever counted as a loss (`ScenarioBook`'s sums of open orders). Adding up orders as if all were

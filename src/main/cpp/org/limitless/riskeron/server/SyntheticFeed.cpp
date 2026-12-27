@@ -14,7 +14,11 @@ namespace {
 constexpr std::size_t MAX_UNDERLYINGS = 400;
 constexpr std::size_t CORRELATIONS_PER_MESSAGE = 1'000;
 constexpr std::uint32_t PARENT_ACCOUNT_ID = 1'000;
-constexpr std::uint64_t MESSAGES_PER_FILL = 10; // once the portfolio is there
+constexpr std::uint64_t MESSAGES_PER_FILL = 10;  // once the portfolio is there
+constexpr std::uint64_t MESSAGES_PER_HALT = 100; // or its end
+constexpr std::uint32_t STOCK_MARKET_ID = 1;
+constexpr std::uint32_t DERIVATIVES_MARKET_ID = 2;
+constexpr std::uint32_t MARKET_COUNT = 2;
 
 sbe::InstrumentKind::Value kindOf(const InstrumentType type)
 {
@@ -56,7 +60,7 @@ SyntheticFeed::SyntheticFeed(const SyntheticSize& size, const std::uint64_t seed
 std::uint64_t SyntheticFeed::setupCount() const
 {
     return m_inputs.portfolio.instruments.size() + 1 + m_correlationParts + m_inputs.market.size() + m_futureCount +
-           m_inputs.portfolio.accountCount + 1 + m_inputs.portfolio.positions.size();
+           MARKET_COUNT + m_inputs.portfolio.accountCount + 1 + m_inputs.portfolio.positions.size();
 }
 
 std::vector<char> SyntheticFeed::message(const std::uint64_t index, const std::int64_t baseTimeNs) const
@@ -72,7 +76,8 @@ std::vector<char> SyntheticFeed::message(const std::uint64_t index, const std::i
                 .strike(instrument.strike)
                 .multiplier(instrument.multiplier)
                 .expiryNs(baseTimeNs + std::llround(instrument.expiryYears * 365 * 24 * 3600) * 1'000'000'000)
-                .kind(kindOf(instrument.type));
+                .kind(kindOf(instrument.type))
+                .marketId(instrument.type == InstrumentType::Underlying ? STOCK_MARKET_ID : DERIVATIVES_MARKET_ID);
         });
     }
     i -= instruments.size();
@@ -96,6 +101,11 @@ std::vector<char> SyntheticFeed::message(const std::uint64_t index, const std::i
         return futurePrice(static_cast<std::uint32_t>(i), 1.0);
     }
     i -= m_futureCount;
+    if (i < MARKET_COUNT)
+    {
+        return marketState(static_cast<std::uint32_t>(i + 1), std::nullopt, true, baseTimeNs);
+    }
+    i -= MARKET_COUNT;
     if (i <= accountCount)
     {
         return accountDefinition(static_cast<std::uint32_t>(i));
@@ -116,11 +126,33 @@ std::vector<char> SyntheticFeed::message(const std::uint64_t index, const std::i
         return fill(index, random[0] % accountCount, static_cast<std::uint32_t>(random[1] % instruments.size()),
                     random[3] % 2 == 0 ? lots : -lots);
     }
+    if (i % MESSAGES_PER_HALT == MESSAGES_PER_HALT / 2)
+    {
+        return marketState(STOCK_MARKET_ID, 1, i / MESSAGES_PER_HALT % 2 == 1, baseTimeNs);
+    }
     const double factor = std::exp(0.02 * (random[0] * 0x1p-32 - 0.5));
     const std::size_t moved = i % (m_inputs.market.size() + m_futureCount);
     return moved < m_inputs.market.size()
                ? marketData(static_cast<std::uint32_t>(moved), factor)
                : futurePrice(static_cast<std::uint32_t>(moved - m_inputs.market.size()), factor);
+}
+
+bool SyntheticFeed::isOfFeed(const std::uint16_t templateId)
+{
+    switch (templateId)
+    {
+        case sbe::InstrumentDefinition::sbeTemplateId():
+        case sbe::ScenarioSet::sbeTemplateId():
+        case sbe::ScenarioCorrelation::sbeTemplateId():
+        case sbe::MarketData::sbeTemplateId():
+        case sbe::FuturePrice::sbeTemplateId():
+        case sbe::MarketStateChange::sbeTemplateId():
+        case sbe::AccountDefinition::sbeTemplateId():
+        case sbe::Fill::sbeTemplateId():
+            return true;
+        default:
+            return false;
+    }
 }
 
 std::vector<char> SyntheticFeed::tradeCheck(const std::uint64_t index, const std::uint64_t correlationId) const
@@ -191,7 +223,21 @@ std::vector<char> SyntheticFeed::marketData(const std::uint32_t underlying, cons
             .spot(market.spot * spotFactor)
             .volatility(market.volatility)
             .rate(market.rate)
-            .dividendYield(market.dividendYield);
+            .dividendYield(market.dividendYield)
+            .marketId(STOCK_MARKET_ID);
+    });
+}
+
+std::vector<char> SyntheticFeed::marketState(const std::uint32_t marketId,
+                                             const std::optional<std::uint32_t> underlyingId, const bool isOpen,
+                                             const std::int64_t eventTimeNs)
+{
+    using Message = sbe::MarketStateChange;
+    return encoded<Message>([&](Message& message) {
+        message.eventTimeNs(eventTimeNs)
+            .marketId(marketId)
+            .underlyingId(underlyingId.value_or(Message::underlyingIdNullValue()))
+            .state(isOpen ? sbe::MarketState::OPEN : sbe::MarketState::HALTED);
     });
 }
 

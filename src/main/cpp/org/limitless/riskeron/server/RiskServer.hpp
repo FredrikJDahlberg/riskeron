@@ -24,6 +24,7 @@ struct LogMessage
     std::int32_t connectionId = 0;
     std::uint16_t groupMask = 0;
     std::span<const char> bytes; // with its SBE message header
+    std::int64_t clusterTimeNs = 0;
 };
 
 struct CheckAnswer
@@ -91,7 +92,7 @@ class RiskServer
 
     // Snapshots.
 
-    static constexpr std::uint32_t SNAPSHOT_FORMAT = 4;
+    static constexpr std::uint32_t SNAPSHOT_FORMAT = 5;
 
     /** Writes the record with this index. @return its length, or 0 after the last */
     std::int32_t onSnapshot(std::span<std::uint8_t> buffer, std::int32_t recordIndex);

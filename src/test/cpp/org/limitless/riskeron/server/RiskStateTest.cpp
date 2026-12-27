@@ -1,6 +1,8 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <map>
+#include <optional>
 #include <stdexcept>
 
 #include <gtest/gtest.h>
@@ -370,6 +372,14 @@ std::vector<RiskState> stages()
         state.onCheckReply(7, true);
     }
     state.onCheck(6, { { 21, 4, 1 }, 61, 1'002, 10, -9, 503 });
+    for (const auto& [instrumentId, marketId] : { std::pair(10u, 1u), std::pair(11u, 2u) })
+    {
+        const ListedInstrument listed = state.inputs().instruments.at(instrumentId);
+        EXPECT_TRUE(state.onInstrument(7, instrumentId, listed, marketId));
+    }
+    state.onMarketState(1, {}, MarketState::Closed, 50, 60);
+    state.onMarketState(1, 5, MarketState::Disconnected, 51, 61);
+    state.onPriceFrom(2, 62); // which has said no state
     state.onTime(YEAR);
     completeRun(state, 7, 1.0);
     state.onQuery(8, { 21, 4, 1 }, 70, { false, 1'001 });
@@ -408,6 +418,11 @@ TEST(RiskState, SnapshotRestoresTheWholeState)
             ASSERT_EQ(one->openChecks().size(), 1u);
             EXPECT_EQ(one->openChecks().at(8).quantity, -5);
             one->onCheckReply(8);
+            const std::uint32_t underlyingId = one->inputs().instruments.at(10).underlyingId;
+            EXPECT_EQ(one->markets().statusOf(10, 5), (MarketStatus{ MarketState::Disconnected, 51, 61 }));
+            EXPECT_EQ(one->markets().statusOf(10, 6), (MarketStatus{ MarketState::Closed, 50, 61 }));
+            EXPECT_EQ(one->markets().statusOf(11, 3), (MarketStatus{ MarketState::Unknown, {}, 62 }));
+            EXPECT_EQ(one->marketOf(10), one->markets().statusOf(10, underlyingId));
             const auto& accounts = one->accounts();
             EXPECT_EQ(accounts.limitsOver(1'001).size(), 3u);
             EXPECT_EQ(accounts.definitions().at(2'000).limits, (RiskLimits{ {}, 80.0 }));
@@ -483,6 +498,74 @@ TEST(RiskState, AccountsMakeNoCutDue)
     state.onTime(2 * YEAR);
     EXPECT_EQ(state.pendingCut(), nullptr);
     EXPECT_TRUE(state.onFill(8, 1'001, 10, 5)) << "a trade that was made counts, blocked or not";
+}
+
+// The book's is kept by counting, an account's is looked up.
+TEST(RiskState, TheBooksMarketIsTheLeastOpenOfItsAccounts)
+{
+    std::uint64_t random = 5;
+    const auto next = [&](const std::uint64_t count) {
+        random = random * 6'364'136'223'846'793'005 + 1'442'695'040'888'963'407;
+        return static_cast<std::uint32_t>((random >> 33) % count);
+    };
+    RiskState state;
+    std::map<MarketState, int> seen;
+    for (int step = 1; step <= 5'000; ++step)
+    {
+        const std::uint32_t instrumentId = next(6);
+        const std::uint32_t marketId = next(3);
+        const auto marketState = static_cast<MarketState>(next(5));
+        switch (next(8))
+        {
+            case 0: {
+                const std::uint32_t underlyingId = next(2);
+                const auto market = marketId != 0 ? std::optional(marketId) : std::nullopt;
+                ASSERT_TRUE(state.onInstrument(step, instrumentId,
+                                               { InstrumentType::Underlying, underlyingId, 0.0, 1.0, 0 }, market));
+                break;
+            }
+            case 1:
+                state.onMarketState(marketId, {}, marketState, step, step);
+                break;
+            case 2:
+                state.onMarketState(marketId, next(2), marketState, step, step);
+                break;
+            case 3:
+                state = RiskState::deserialize(state.serialize());
+                break;
+            default: {
+                // Mostly back to nothing, or everything would be held.
+                const std::uint32_t accountId = next(3);
+                const auto& positions = state.inputs().positions;
+                const auto held = positions.find({ accountId, instrumentId });
+                const std::int64_t quantity = held != positions.end() && next(4) != 0 ? -held->second : 1;
+                state.onFill(step, accountId, instrumentId, quantity);
+                break;
+            }
+        }
+        std::optional<MarketStatus> least;
+        for (std::uint32_t accountId = 0; accountId < 3; ++accountId)
+        {
+            const auto& positions = state.inputs().positions;
+            if (std::ranges::none_of(positions, [&](const auto& position) {
+                    return position.first.first == accountId && position.second != 0;
+                }))
+            {
+                continue;
+            }
+            const auto status = state.marketOf(RiskSubject{ false, accountId });
+            least = !least ? status
+                           : MarketStatus{ std::max(least->state, status.state),
+                                           {},
+                                           std::min(least->heardNs, status.heardNs) };
+        }
+        const auto book = state.marketOf(RiskSubject{ true, 0 });
+        const auto expected = least.value_or(MarketStatus{});
+        ASSERT_EQ(book.state, expected.state) << step;
+        ASSERT_EQ(book.heardNs, expected.heardNs) << step;
+        ++seen[book.state];
+    }
+    EXPECT_EQ(seen.size(), 5u);
 }
 
 TEST(RiskState, RejectsADamagedSnapshot)
