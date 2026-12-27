@@ -37,6 +37,7 @@ public:
         NO_RESULT = static_cast<std::uint8_t>(1),
         UNKNOWN_INSTRUMENT = static_cast<std::uint8_t>(2),
         NO_SHOCK = static_cast<std::uint8_t>(3),
+        NO_PRICE = static_cast<std::uint8_t>(4),
         NULL_VALUE = static_cast<std::uint8_t>(255)
     };
 
@@ -48,6 +49,7 @@ public:
             case static_cast<std::uint8_t>(1): return NO_RESULT;
             case static_cast<std::uint8_t>(2): return UNKNOWN_INSTRUMENT;
             case static_cast<std::uint8_t>(3): return NO_SHOCK;
+            case static_cast<std::uint8_t>(4): return NO_PRICE;
             case static_cast<std::uint8_t>(255): return NULL_VALUE;
         }
 
@@ -62,6 +64,7 @@ public:
             case NO_RESULT: return "NO_RESULT";
             case UNKNOWN_INSTRUMENT: return "UNKNOWN_INSTRUMENT";
             case NO_SHOCK: return "NO_SHOCK";
+            case NO_PRICE: return "NO_PRICE";
             case NULL_VALUE: return "NULL_VALUE";
         }
 

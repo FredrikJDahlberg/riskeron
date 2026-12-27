@@ -27,12 +27,17 @@ PnlMatrix ReferenceBackend::computePnl(const Portfolio& portfolio, const Market&
         const auto logReturn = scenarios.spotLogReturn(instrument.underlying);
         const auto volatilityFactor = scenarios.volatilityFactor(instrument.underlying);
         const double basePrice = price(instrument, base);
+        // What a future makes does not show in what it is worth.
+        const bool isFuture = instrument.type == InstrumentType::Future;
+        const double futurePrice = isFuture && instrument.expiryYears > 0.0 ? instrument.price : 0.0;
         for (std::size_t scenario = 0; scenario < scenarios.count(); ++scenario)
         {
             auto shocked = base;
             shocked.spot *= std::exp(logReturn[scenario]);
             shocked.volatility *= volatilityFactor[scenario];
-            const double unitPnl = (price(instrument, shocked) - basePrice) * instrument.multiplier;
+            const double gain =
+                isFuture ? futurePrice * std::expm1(logReturn[scenario]) : price(instrument, shocked) - basePrice;
+            const double unitPnl = gain * instrument.multiplier;
             for (const auto& position : positionsOf[index])
             {
                 result.account(position.account)[scenario] += static_cast<double>(position.quantity) * unitPnl;

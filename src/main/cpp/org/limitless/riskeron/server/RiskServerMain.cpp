@@ -63,7 +63,7 @@ class Replica final
     Replica(const BackendFactory& createBackend, const bool logRuns) :
       m_logRuns(logRuns),
       m_worker(createBackend),
-      m_server(SOURCE_ID, m_worker, *this),
+      m_server(SOURCE_ID, m_worker, m_pricing, *this),
       m_application(configuration(*this), *this)
     {}
 
@@ -104,6 +104,7 @@ class Replica final
 
     void onCaughtUp(const std::int64_t clusterSeqNo)
     {
+        m_server.onCaughtUp();
         std::printf("# caught up at %lld, %llu messages skipped\n", static_cast<long long>(clusterSeqNo),
                     static_cast<unsigned long long>(m_server.skipped()));
     }
@@ -185,9 +186,10 @@ class Replica final
         {
             digest = (digest ^ byte) * 0x100000001b3;
         }
-        std::printf("run cut=%lld completed=%lld backend=%s VaR=%.2f ES=%.2f open=%zu state=%016llx\n",
+        std::printf("run cut=%lld completed=%lld backend=%s VaR=%.2f ES=%.2f orders=%zu open=%zu state=%016llx\n",
                     static_cast<long long>(run->cut), static_cast<long long>(clusterSeqNo), run->backend.c_str(),
                     run->book->tail.valueAtRisk99, run->book->tail.expectedShortfall975,
+                    m_server.state().orders().orders().size(),
                     m_server.state().openQueries().size() + m_server.state().openChecks().size(),
                     static_cast<unsigned long long>(digest));
     }
@@ -196,6 +198,7 @@ class Replica final
     std::int64_t m_loggedCut = 0;
     std::string m_fault;
     ThreadedWorker m_worker;
+    ThreadPool m_pricing;
     RiskServer m_server;
     Application m_application;
 };

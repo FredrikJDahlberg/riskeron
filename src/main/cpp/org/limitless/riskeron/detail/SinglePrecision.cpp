@@ -27,7 +27,7 @@ Shocks shocksOf(const ScenarioSet& scenarios)
 pricing::OptionTerms termsOf(const Instrument& instrument, const UnderlyingMarket& market)
 {
     pricing::OptionTerms terms{};
-    if (instrument.type == InstrumentType::Underlying)
+    if (!isOption(instrument.type))
     {
         terms.spot = 1.0f;
         terms.moneyness = -1.0f;
@@ -51,7 +51,15 @@ pricing::OptionTerms termsOf(const Instrument& instrument, const UnderlyingMarke
 
 double scaleOf(const Position& position, const Instrument& instrument, const UnderlyingMarket& market)
 {
-    const double unit = instrument.type == InstrumentType::Underlying ? market.spot : instrument.strike;
+    double unit = instrument.strike;
+    if (instrument.type == InstrumentType::Underlying)
+    {
+        unit = market.spot;
+    }
+    else if (instrument.type == InstrumentType::Future)
+    {
+        unit = instrument.expiryYears > 0.0 ? instrument.price : 0.0;
+    }
     return static_cast<double>(position.quantity) * instrument.multiplier * unit;
 }
 

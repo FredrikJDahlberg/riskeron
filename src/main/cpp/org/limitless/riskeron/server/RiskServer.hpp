@@ -4,6 +4,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <vector>
 
@@ -32,13 +33,15 @@ struct CheckAnswer
         Ok,
         NoResult,
         UnknownInstrument,
-        NoShock
+        NoShock,
+        NoPrice
     };
 
     Status status = Status::NoResult;
     std::int64_t cut = 0;
     std::int64_t valuationTimeNs = 0;
     TradeImpact impact;
+    Decision decision;
 };
 
 /** The way to the log. Both return false if the message was not taken and is to be offered again. */
@@ -53,19 +56,21 @@ class LogPublisher
 
 /**
  * One replica of the risk server, without its connection to the cluster. Every replica applies the log to a RiskState.
- * The leader's also has the newest cut computed, publishes the run, and answers queries.
+ * The leader's also has the newest cut computed, publishes the run, and answers queries and trade checks.
  *
  * What the leader has sent is remembered only here, and forgotten when it loses the lead: the next leader sends
- * whatever the log then lacks. Single-threaded, but for the worker's own thread.
+ * whatever the log then lacks. Single-threaded, but for the threads of the worker
+ * and of the pricing.
  */
 class RiskServer
 {
   public:
     /**
      * @param sourceId the server's own; runs from others are skipped
-     * @param worker   and publisher: must outlive this
+     * @param worker   computes the runs. It, pricing and publisher must outlive this
+     * @param pricing  works out what new prices do to the figures for trade checks
      */
-    RiskServer(std::int32_t sourceId, Worker& worker, LogPublisher& publisher);
+    RiskServer(std::int32_t sourceId, Worker& worker, Executor& pricing, LogPublisher& publisher);
 
     // From the log, in its order.
 
@@ -74,12 +79,19 @@ class RiskServer
 
     void onLeadershipChanged(bool leading);
 
-    /** Does what the leader has to do. @return how much was done, 0 for nothing */
+    /** The log has been read up to where it was at the start. Only then is it worth keeping the live figures. */
+    void onCaughtUp();
+
+    /**
+     * Does what the leader has to do, and what every replica does to be ready to lead.
+     *
+     * @return how much was done, 0 for nothing
+     */
     int doWork();
 
     // Snapshots.
 
-    static constexpr std::uint32_t SNAPSHOT_FORMAT = 2;
+    static constexpr std::uint32_t SNAPSHOT_FORMAT = 4;
 
     /** Writes the record with this index. @return its length, or 0 after the last */
     std::int32_t onSnapshot(std::span<std::uint8_t> buffer, std::int32_t recordIndex);
@@ -99,20 +111,58 @@ class RiskServer
   private:
     bool apply(const LogMessage& message);
     void encode(const RunOutput& output);
+
+    // Has the book make a change that the state has made. If it cannot, it is given up, and the next check asks for
+    // another: it must never be left behind.
+    template<typename Change>
+    void updateBook(Change&& change);
+    void updateBookOrders(std::uint32_t accountId, std::uint32_t instrumentId);
+
+    void forgetBookOfOtherScenarios();
+    [[nodiscard]] bool needsBook() const;
+    int keepBook();
+    void askForBook();
+    void adopt(RunOutput& output);
     int answerCheck();
+    int answerQuery();
+    // Up to which message the book has every price.
+    [[nodiscard]] std::int64_t cutOfBook() const;
 
-    // Nothing while it has to wait for a TradeChecker, which it asks for if none is on its way.
+    // Nothing while it has to wait for a book, which it asks for if none is on its way.
     std::optional<CheckAnswer> answerTo(const TradeCheck& check);
-    [[nodiscard]] bool isCheckerOutdated() const;
+    std::optional<CheckAnswer> figuresOf(const TradeCheck& check);
 
+    // The orders that this leader has accepted but whose replies are not on the log yet. Without them, two checks that
+    // are answered before the first reply is on the log would each find room for itself alone.
+    const OpenOrders& acceptedOrders();
+    // Those and the ones of the state.
+    OpenQuantity openQuantityOf(std::uint32_t accountId, std::uint32_t instrumentId);
+    CheckContext contextOfChecks();
+
+    // A book follows the log in everything but time, so it has to be replaced now and then. To make one takes several
+    // times as long as a run, which would wait for it.
+    static constexpr std::int64_t BOOK_AGE_NS = 10'000'000'000;
     static constexpr std::int64_t NOTHING = std::numeric_limits<std::int64_t>::min();
 
     std::int32_t m_sourceId;
     Worker& m_worker;
+    Executor& m_pricing;
     LogPublisher& m_publisher;
     RiskState m_state;
     std::uint64_t m_skipped = 0;
     std::int64_t m_clusterTimeNs = 0; // 0 until the first heartbeat, also after a restore
+
+    // Every replica keeps the live figures, so that a new leader has them at once. They are not replicated: each has
+    // its own, by its own time.
+    // Null, or of the present scenarios and up to date with the state but for its time and prices being worked out. The
+    // worker makes it, and it follows the log from there.
+    std::unique_ptr<ScenarioBook> m_book;
+    std::shared_ptr<const ScenarioParameters> m_bookScenarios;
+    bool m_isBookDue = false;      // one was asked for, for checks alone
+    bool m_bookFailed = false;     // and could not be made
+    std::int64_t m_nextBookNs = 0; // after a failure not before this, unless a check needs one
+    bool m_isCaughtUp = false;
+    std::shared_ptr<const Accounts> m_accountsNow; // a copy for the worker; null once an account is defined
 
     // The leader's.
     bool m_leading = false;
@@ -122,11 +172,9 @@ class RiskServer
     std::vector<std::vector<char>> m_outbox; // the messages of a run
     std::size_t m_sent = 0;                  // how many of them are published
 
-    std::int64_t m_repliedCheck = NOTHING;   // newest trade check answered in this term
-    std::unique_ptr<TradeChecker> m_checker; // of the newest cut computed in this term
-    bool m_isCheckerNew = false;             // it has answered nothing yet
-    bool m_isCheckerDue = false;             // one was asked for, for checks alone
-    bool m_checkerFailed = false;            // and could not be made
+    std::int64_t m_repliedCheck = NOTHING; // newest trade check answered in this term
+    std::set<std::int64_t> m_accepted;     // checks for orders accepted in this term, until they have their replies
+    OpenOrders m_acceptedOrders;           // of those
 
     std::vector<std::uint8_t> m_snapshot; // being written or restored
 };

@@ -60,6 +60,10 @@ double price(const Instrument& instrument, const UnderlyingMarket& market)
     {
         return market.spot;
     }
+    if (instrument.type == InstrumentType::Future)
+    {
+        return 0.0;
+    }
     return optionValue(instrument, market, termsOf(instrument, market));
 }
 
@@ -68,6 +72,10 @@ Valuation valuate(const Instrument& instrument, const UnderlyingMarket& market)
     if (instrument.type == InstrumentType::Underlying)
     {
         return { .value = market.spot, .delta = 1.0 };
+    }
+    if (instrument.type == InstrumentType::Future)
+    {
+        return { .value = 0.0, .delta = instrument.expiryYears > 0.0 ? instrument.price / market.spot : 0.0 };
     }
     const Terms terms = termsOf(instrument, market);
     Valuation result{ .value = optionValue(instrument, market, terms) };

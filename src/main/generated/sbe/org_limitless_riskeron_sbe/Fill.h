@@ -93,6 +93,8 @@
 #define SBE_NULLVALUE_UINT64 (std::numeric_limits<std::uint64_t>::max)()
 
 
+#include "CheckDecision.h"
+#include "AccountStatus.h"
 #include "MessageHeader.h"
 #include "Scope.h"
 #include "RunStatus.h"
@@ -122,10 +124,10 @@ private:
     }
 
 public:
-    static constexpr std::uint16_t SBE_BLOCK_LENGTH = static_cast<std::uint16_t>(32);
+    static constexpr std::uint16_t SBE_BLOCK_LENGTH = static_cast<std::uint16_t>(40);
     static constexpr std::uint16_t SBE_TEMPLATE_ID = static_cast<std::uint16_t>(5);
     static constexpr std::uint16_t SBE_SCHEMA_ID = static_cast<std::uint16_t>(260);
-    static constexpr std::uint16_t SBE_SCHEMA_VERSION = static_cast<std::uint16_t>(2);
+    static constexpr std::uint16_t SBE_SCHEMA_VERSION = static_cast<std::uint16_t>(4);
     static constexpr const char* SBE_SEMANTIC_VERSION = "1.0";
 
     enum MetaAttribute
@@ -180,7 +182,7 @@ public:
 
     SBE_NODISCARD static SBE_CONSTEXPR std::uint16_t sbeBlockLength() SBE_NOEXCEPT
     {
-        return static_cast<std::uint16_t>(32);
+        return static_cast<std::uint16_t>(40);
     }
 
     SBE_NODISCARD static SBE_CONSTEXPR std::uint64_t sbeBlockAndHeaderLength() SBE_NOEXCEPT
@@ -200,7 +202,7 @@ public:
 
     SBE_NODISCARD static SBE_CONSTEXPR std::uint16_t sbeSchemaVersion() SBE_NOEXCEPT
     {
-        return static_cast<std::uint16_t>(2);
+        return static_cast<std::uint16_t>(4);
     }
 
     SBE_NODISCARD static const char *sbeSemanticVersion() SBE_NOEXCEPT
@@ -639,13 +641,82 @@ public:
         return *this;
     }
 
+    SBE_NODISCARD static const char *orderIdMetaAttribute(const MetaAttribute metaAttribute) SBE_NOEXCEPT
+    {
+        switch (metaAttribute)
+        {
+            case MetaAttribute::PRESENCE: return "optional";
+            default: return "";
+        }
+    }
+
+    static SBE_CONSTEXPR std::uint16_t orderIdId() SBE_NOEXCEPT
+    {
+        return 6;
+    }
+
+    SBE_NODISCARD static SBE_CONSTEXPR std::uint64_t orderIdSinceVersion() SBE_NOEXCEPT
+    {
+        return 3;
+    }
+
+    SBE_NODISCARD bool orderIdInActingVersion() SBE_NOEXCEPT
+    {
+        return m_actingVersion >= orderIdSinceVersion();
+    }
+
+    SBE_NODISCARD static SBE_CONSTEXPR std::size_t orderIdEncodingOffset() SBE_NOEXCEPT
+    {
+        return 32;
+    }
+
+    static SBE_CONSTEXPR std::uint64_t orderIdNullValue() SBE_NOEXCEPT
+    {
+        return SBE_NULLVALUE_UINT64;
+    }
+
+    static SBE_CONSTEXPR std::uint64_t orderIdMinValue() SBE_NOEXCEPT
+    {
+        return UINT64_C(0x0);
+    }
+
+    static SBE_CONSTEXPR std::uint64_t orderIdMaxValue() SBE_NOEXCEPT
+    {
+        return UINT64_C(0xfffffffffffffffe);
+    }
+
+    static SBE_CONSTEXPR std::size_t orderIdEncodingLength() SBE_NOEXCEPT
+    {
+        return 8;
+    }
+
+    SBE_NODISCARD std::uint64_t orderId() const SBE_NOEXCEPT
+    {
+        if (m_actingVersion < 3)
+        {
+            return UINT64_C(0xffffffffffffffff);
+        }
+
+        std::uint64_t val;
+        std::memcpy(&val, m_buffer + m_offset + 32, sizeof(std::uint64_t));
+        return SBE_LITTLE_ENDIAN_ENCODE_64(val);
+    }
+
+    Fill &orderId(const std::uint64_t value) SBE_NOEXCEPT
+    {
+        std::uint64_t val = SBE_LITTLE_ENDIAN_ENCODE_64(value);
+        std::memcpy(m_buffer + m_offset + 32, &val, sizeof(std::uint64_t));
+        return *this;
+    }
+
 public:
     Fill &sbeSetAllFields(
         const std::uint64_t fillId,
         const std::int64_t quantity,
         const double price,
         const std::uint32_t accountId,
-        const std::uint32_t instrumentId
+        const std::uint32_t instrumentId,
+        const std::uint64_t orderId
     )
     {
         this->fillId(fillId);
@@ -653,6 +724,7 @@ public:
         this->price(price);
         this->accountId(accountId);
         this->instrumentId(instrumentId);
+        this->orderId(orderId);
         return *this;
     }
 
@@ -691,6 +763,10 @@ friend std::basic_ostream<CharT, Traits> & operator << (
     builder << ", ";
     builder << R"("instrumentId": )";
     builder << +writer.instrumentId();
+
+    builder << ", ";
+    builder << R"("orderId": )";
+    builder << +writer.orderId();
 
     builder << '}';
 

@@ -1,12 +1,12 @@
-// risk_feed: publishes a SyntheticFeed, asks for the book's risk and for what a trade would do, in turns, and
-// prints the runs and replies it sees. It is one instance of the gateway pair RISK-FEED-A and RISK-FEED-B, attached to
-// the ClientProxy of that name. The active one goes on where the log ends, so both need the same settings, and so does
-// a restarted one. See the readme.
+// risk_feed: publishes a SyntheticFeed, asks for the book's risk and to open an order, in turns, and prints the runs
+// and replies it sees. It closes its orders again, but keeps the newest few open. It is one instance of the gateway
+// pair RISK-FEED-A and RISK-FEED-B, attached to the ClientProxy of that name. The active one goes on where the log
+// ends, so both need the same settings, and so does a restarted one. See the readme.
 //
 // Environment: SEQERON_NODE_MEMBER_ID (default 0), SEQERON_AERON_DIR, SEQERON_IDLE_STRATEGY, RISKERON_FEED_NAME
-// (default RISK-FEED-A), and RISKERON_FEED_ with UNDERLYINGS, INSTRUMENTS, ACCOUNTS, POSITIONS (per account),
-// SCENARIOS, SEED, RUN_INTERVAL_MS (1000), RATE (messages a second once the portfolio is there, 100), QUERY_INTERVAL_MS
-// (1000).
+// (default RISK-FEED-A), and RISKERON_FEED_ with UNDERLYINGS, INSTRUMENTS (all of them), FUTURES (how many of those
+// are futures, one for each underlying), ACCOUNTS, POSITIONS (per account), SCENARIOS, SEED, RUN_INTERVAL_MS (1000),
+// RATE (messages a second once the portfolio is there, 100), QUERY_INTERVAL_MS (1000).
 
 #include <algorithm>
 #include <cstdint>
@@ -35,6 +35,7 @@ using namespace org::limitless::riskeron::server;
 
 constexpr std::int32_t SOURCE_ID = 21; // the pair's in the topology
 constexpr std::int32_t NO_CONNECTION = -1;
+constexpr std::size_t KEPT_ORDERS = 3;
 constexpr std::int64_t SECOND = 1'000'000'000;
 
 std::uint32_t setting(const std::string& name, const std::uint32_t fallback)
@@ -50,11 +51,16 @@ std::uint32_t setting(const std::string& name, const std::uint32_t fallback)
 SyntheticSize sizeFromSettings()
 {
     const SyntheticSize defaults;
-    return { .underlyings = setting("UNDERLYINGS", defaults.underlyings),
-             .instruments = setting("INSTRUMENTS", defaults.instruments),
+    const std::uint32_t underlyings = setting("UNDERLYINGS", defaults.underlyings);
+    const std::uint32_t instruments = setting("INSTRUMENTS", defaults.instruments);
+    // A future on each underlying, if there is room.
+    const std::uint32_t futures = std::min(underlyings, instruments - std::min(underlyings, instruments));
+    return { .underlyings = underlyings,
+             .instruments = instruments,
              .accounts = setting("ACCOUNTS", defaults.accounts),
              .positionsPerAccount = setting("POSITIONS", defaults.positionsPerAccount),
-             .scenarios = setting("SCENARIOS", defaults.scenarios) };
+             .scenarios = setting("SCENARIOS", defaults.scenarios),
+             .futures = setting("FUTURES", futures) };
 }
 
 class Feed final : public seqeron::app::SnapshotListener
@@ -89,6 +95,7 @@ class Feed final : public seqeron::app::SnapshotListener
         // Everything an earlier active instance sent and the log will ever have is behind this.
         std::printf("# active, going on from message %llu\n", static_cast<unsigned long long>(m_onLog));
         m_next = m_onLog;
+        m_isClosing = false;
         m_isActive = true;
         return true;
     }
@@ -114,6 +121,7 @@ class Feed final : public seqeron::app::SnapshotListener
             case sbe::MarketData::sbeTemplateId():
             case sbe::ScenarioSet::sbeTemplateId():
             case sbe::ScenarioCorrelation::sbeTemplateId():
+            case sbe::AccountDefinition::sbeTemplateId():
             case sbe::Fill::sbeTemplateId():
                 m_onLog += payload.sourceId() == SOURCE_ID ? 1 : 0;
                 break;
@@ -129,7 +137,20 @@ class Feed final : public seqeron::app::SnapshotListener
                     onReply(decoder.decode<sbe::RiskQueryReply>());
                 }
                 break;
+            case sbe::OrderClosed::sbeTemplateId():
+                std::erase(m_orders, decoder.decode<sbe::OrderClosed>().orderId());
+                m_isClosing = false;
+                break;
             case sbe::TradeCheckReply::sbeTemplateId():
+                // Also those of the other instance, which may not live to close them.
+                if (payload.sourceId() == SOURCE_ID)
+                {
+                    auto reply = decoder.decode<sbe::TradeCheckReply>();
+                    if (reply.decision() == sbe::CheckDecision::ACCEPTED)
+                    {
+                        m_orders.push_back(reply.correlationId());
+                    }
+                }
                 if (payload.sourceId() == SOURCE_ID && payload.connectionId() == m_connectionId)
                 {
                     onReply(decoder.decode<sbe::TradeCheckReply>());
@@ -158,11 +179,11 @@ class Feed final : public seqeron::app::SnapshotListener
         m_fault = std::string(seqeron::app::clusterErrorName(fence)) + ": " + detail;
     }
 
-    // The snapshots': the two numbers that follow from the log.
+    // The snapshots': what follows from the log, two numbers and the open orders.
 
     std::uint32_t formatVersion() const override
     {
-        return 1;
+        return 2;
     }
 
     std::int32_t onSnapshot(const std::span<std::uint8_t> buffer, const std::int32_t recordIndex) override
@@ -173,17 +194,24 @@ class Feed final : public seqeron::app::SnapshotListener
         }
         std::memcpy(buffer.data(), &m_onLog, sizeof m_onLog);
         std::memcpy(buffer.data() + sizeof m_onLog, &m_baseTimeNs, sizeof m_baseTimeNs);
-        return sizeof m_onLog + sizeof m_baseTimeNs;
+        // The newest, if not all have room.
+        const std::size_t fixed = sizeof m_onLog + sizeof m_baseTimeNs;
+        const std::size_t count = std::min(m_orders.size(), (buffer.size() - fixed) / sizeof(std::uint64_t));
+        std::memcpy(buffer.data() + fixed, m_orders.data() + (m_orders.size() - count), count * sizeof(std::uint64_t));
+        return static_cast<std::int32_t>(fixed + count * sizeof(std::uint64_t));
     }
 
     void onRestore(const std::span<const std::uint8_t> record, std::int32_t, std::uint32_t) override
     {
-        if (record.size() != sizeof m_onLog + sizeof m_baseTimeNs)
+        const std::size_t fixed = sizeof m_onLog + sizeof m_baseTimeNs;
+        if (record.size() < fixed || (record.size() - fixed) % sizeof(std::uint64_t) != 0)
         {
             throw std::runtime_error("not a snapshot of risk_feed");
         }
         std::memcpy(&m_onLog, record.data(), sizeof m_onLog);
         std::memcpy(&m_baseTimeNs, record.data() + sizeof m_onLog, sizeof m_baseTimeNs);
+        m_orders.resize((record.size() - fixed) / sizeof(std::uint64_t));
+        std::memcpy(m_orders.data(), record.data() + fixed, m_orders.size() * sizeof(std::uint64_t));
     }
 
   private:
@@ -226,7 +254,7 @@ class Feed final : public seqeron::app::SnapshotListener
                 ++work;
             }
         }
-        return work + query(now);
+        return work + closeOrder() + query(now);
     }
 
     bool publishNext()
@@ -238,6 +266,18 @@ class Feed final : public seqeron::app::SnapshotListener
         }
         ++m_next;
         return true;
+    }
+
+    int closeOrder()
+    {
+        if (m_isClosing || m_orders.size() <= KEPT_ORDERS ||
+            !publish(NO_CONNECTION,
+                     encoded<sbe::OrderClosed>([&](sbe::OrderClosed& message) { message.orderId(m_orders.front()); })))
+        {
+            return 0;
+        }
+        m_isClosing = true;
+        return 1;
     }
 
     int query(const std::int64_t now)
@@ -314,15 +354,17 @@ class Feed final : public seqeron::app::SnapshotListener
         }
         if (reply.status() == sbe::CheckStatus::OK)
         {
-            std::printf("check cut=%lld account=%u instrument=%u quantity=%lld VaR %.2f -> %.2f, answered in %.1f ms\n",
-                        static_cast<long long>(reply.cut()), reply.accountId(), reply.instrumentId(),
-                        static_cast<long long>(reply.quantity()), reply.valueAtRisk99Before(),
-                        reply.valueAtRisk99After(), *latencyMs);
+            std::printf(
+                "check cut=%lld account=%u instrument=%u quantity=%lld VaR %.2f -> %.2f %s, answered in %.1f ms\n",
+                static_cast<long long>(reply.cut()), reply.accountId(), reply.instrumentId(),
+                static_cast<long long>(reply.quantity()), reply.valueAtRisk99Before(), reply.valueAtRisk99After(),
+                sbe::CheckDecision::c_str(reply.decision()), *latencyMs);
         }
         else
         {
-            std::printf("check has no result, status %s, answered in %.1f ms\n",
-                        sbe::CheckStatus::c_str(reply.status()), *latencyMs);
+            std::printf("check has no result, status %s, %s, answered in %.1f ms\n",
+                        sbe::CheckStatus::c_str(reply.status()), sbe::CheckDecision::c_str(reply.decision()),
+                        *latencyMs);
         }
     }
 
@@ -351,11 +393,13 @@ class Feed final : public seqeron::app::SnapshotListener
     std::string m_fault;
 
     // Follow from the log, and are alike in both instances.
-    std::uint64_t m_onLog = 0;     // messages of the feed that were sequenced
-    std::int64_t m_baseTimeNs = 0; // the first heartbeat, from which expiries count
+    std::uint64_t m_onLog = 0;           // messages of the feed that were sequenced
+    std::int64_t m_baseTimeNs = 0;       // the first heartbeat, from which expiries count
+    std::vector<std::uint64_t> m_orders; // open ones, the oldest first
 
     bool m_isActive = false;
     bool m_isCaughtUp = false;
+    bool m_isClosing = false; // a close is on its way
     std::uint64_t m_next = 0;
     std::int64_t m_streamStartNs = 0;
     std::uint64_t m_streamSent = 0;

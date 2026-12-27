@@ -2,16 +2,77 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cmath>
+#include <random>
+#include <vector>
+
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 
 #include "org/limitless/riskeron/BlackScholes.hpp"
+#include "org/limitless/riskeron/FastCpuBackend.hpp"
+#include "org/limitless/riskeron/PreTradeRisk.hpp"
 #include "org/limitless/riskeron/ReferenceBackend.hpp"
 #include "org/limitless/riskeron/SyntheticPortfolio.hpp"
 
 namespace org::limitless::riskeron {
 namespace {
+
+// Ranks all outcomes, without a bound from a sample.
+TailRisk plainTailRisk(std::vector<double> pnl)
+{
+    std::ranges::sort(pnl);
+    const std::size_t count = (pnl.size() + 39) / 40;
+    double sum = 0.0;
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        sum += pnl[i];
+    }
+    return { -pnl[(pnl.size() + 99) / 100 - 1], -sum / static_cast<double>(count) };
+}
+
+TEST(RiskEngine, TailRiskIsOfTheSmallestOutcomesHoweverTheyLie)
+{
+    std::mt19937_64 random(3);
+    std::normal_distribution<double> normal(0.0, 1'000.0);
+    for (const std::size_t size : { 1u, 40u, 1'999u, 2'000u, 2'001u, 10'000u, 100'003u })
+    {
+        SCOPED_TRACE(size);
+        std::vector<double> pnl(size);
+        std::ranges::generate(pnl, [&] { return normal(random); });
+        const auto check = [&](const char* order) {
+            const auto actual = tailRisk(pnl);
+            const auto expected = plainTailRisk(pnl);
+            EXPECT_EQ(actual.valueAtRisk99, expected.valueAtRisk99) << order;
+            EXPECT_EQ(actual.expectedShortfall975, expected.expectedShortfall975) << order;
+        };
+        check("any");
+        auto rounded = pnl;
+        std::ranges::transform(pnl, pnl.begin(), [](const double x) { return std::round(x / 500.0); });
+        check("many equal");
+        pnl = rounded;
+        std::ranges::sort(pnl);
+        check("ascending");
+        std::ranges::reverse(pnl);
+        check("descending");
+        // The sample sees only the smallest, so that too few are below its bound.
+        for (std::size_t i = 0; i < size; ++i)
+        {
+            pnl[i] = i % 16 == 0 ? -1e6 - static_cast<double>(i) : static_cast<double>(i);
+        }
+        check("every sixteenth small");
+        for (std::size_t i = 0; i < size; ++i)
+        {
+            pnl[i] = i % 16 == 0 ? static_cast<double>(i) : -static_cast<double>(i);
+        }
+        check("every sixteenth large");
+        std::ranges::fill(pnl, 7.0);
+        check("all equal");
+    }
+}
 
 TEST(TailRisk, PicksTheRightLosses)
 {
@@ -183,6 +244,38 @@ TEST(RiskEngine, UsesPastReturns)
     const auto risk = computeRisk(backend, portfolio, market, ScenarioSet::fromReturns(1, 1, returns)).accounts[0].tail;
     EXPECT_NEAR(risk.valueAtRisk99, 100'000.0 * 0.0496, 1e-6);
     EXPECT_NEAR(risk.expectedShortfall975, 100'000.0 * 0.0494, 1e-6); // the mean of days 488 to 500
+}
+
+// By hand: 3 futures of 100 at 2,010 on an index at 2,000, which falls by 10 %.
+TEST(RiskEngine, AFutureMakesTheMoveOfTheUnderlyingOnItsOwnPrice)
+{
+    const Market market{ { 2'000.0, 0.2, 0.03, 0.0 } };
+    Instrument future{ .type = InstrumentType::Future, .expiryYears = 0.1, .multiplier = 100.0, .price = 2'010.0 };
+    const auto scenarios = ScenarioSet::fromReturns(1, 1, std::vector{ -0.10, 0.05 }, std::vector{ 1.0, 1.5 });
+    const std::vector<std::shared_ptr<Backend>> backends{ std::make_shared<ReferenceBackend>(),
+                                                          std::make_shared<FastCpuBackend>(1) };
+    for (const auto& backend : backends)
+    {
+        const auto pnl = computePnl(*backend, { 1, { future }, { { 0, 0, 3 } } }, market, scenarios);
+        EXPECT_NEAR(pnl.account(0)[0], -60'300.0, 0.01);
+        EXPECT_NEAR(pnl.account(0)[1], 30'150.0, 0.01);
+    }
+    const auto exposure = exposures({ 1, { future }, { { 0, 0, 3 } } }, market).front();
+    EXPECT_EQ(exposure.value, 0.0);
+    EXPECT_NEAR(exposure.delta, 603'000.0, 1e-6);
+
+    std::vector<double> added(2, 0.0);
+    addPnl(added, future, 3.0, market, scenarios);
+    EXPECT_NEAR(added[0], -60'300.0, 1e-6);
+
+    future.expiryYears = 0.0;
+    for (const auto& backend : backends)
+    {
+        const auto pnl = computePnl(*backend, { 1, { future }, { { 0, 0, 3 } } }, market, scenarios);
+        EXPECT_EQ(pnl.account(0)[0], 0.0);
+    }
+    future.price = 0.0;
+    EXPECT_THROW(validate({ 1, { future }, {} }, market), std::invalid_argument);
 }
 
 } // namespace

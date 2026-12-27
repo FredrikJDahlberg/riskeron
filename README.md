@@ -4,8 +4,8 @@
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-green)](LICENSE)
 
-Portfolio risk for stocks and European options: every position is revalued under thousands of market scenarios, and each account
-gets its 99 % value at risk, 97.5 % expected shortfall and Greeks. For equity books there are also historical
+Portfolio risk for stocks, futures and European options: every position is revalued under thousands of market scenarios,
+and each account gets its 99 % value at risk, 97.5 % expected shortfall and Greeks. For equity books there are also historical
 scenarios, stress tests, sector and factor exposures, and a pre-trade check. C++20, for Linux and macOS.
 
 It runs on the CPU, or on the GPU of a Mac through Metal. A CUDA backend is planned and not here yet.
@@ -105,10 +105,23 @@ const TradeImpact impact = preTrade.check({ .account = 0, .instrument = 0, .quan
 impact.after.valueAtRisk99 - impact.before.valueAtRisk99;
 ```
 
-`PreTradeRisk` reports the risk and leaves it to the caller to compare it with a limit. It holds the prices it was made
-with: make a new one when they have moved. With 10,000 scenarios a check takes about 0.06 ms for a stock and 0.7 ms for
+`PreTradeRisk` reports the risk of one account; `breachOf()` compares it with a limit. It holds the prices it was made
+with: make a new one when they have moved. With 10,000 scenarios a check takes about 0.04 ms for a stock and 0.7 ms for
 an option, on one core of an Apple M1 Pro. The [risk server](#risk-server) answers such checks too; it does not offer
 the other functions of this section yet.
+
+### Futures
+
+A future on a stock or an index has a price of its own, a multiplier and an expiry:
+
+```cpp
+const Instrument future{ .type = InstrumentType::Future, .underlying = 0, .expiryYears = 0.1, .multiplier = 100.0,
+                         .price = 2'010.0 };
+```
+
+It is worth nothing, because its gains are paid out every day, but it has risk and delta: its price moves by the same
+share as the underlying's. After its expiry it has neither. The backtest refuses futures, because its history has only
+the prices of underlyings.
 
 ## What it computes
 
@@ -157,23 +170,101 @@ The fast backend uses 8 floats at a time when built for AVX2, with `-DRISKERON_A
 
 ## Risk server
 
-`risk_server` runs beside every member of a seqeron 0.20.0 cluster. Each replica follows the log; the leader's computes.
+`risk_server` runs beside every member of a seqeron 0.20.0 cluster. Each replica follows the log; the leader's
+computes runs and answers.
 
-- **Inputs** are messages of [sbe-risk.xml](src/main/sbe/sbe-risk.xml): instruments, market data, a scenario set and
-  fills.
+- **Inputs** are messages of [sbe-risk.xml](src/main/sbe/sbe-risk.xml): instruments, market data, prices of
+  futures, a scenario set and fills. While a future that has had no `FuturePrice` is held, there are no runs, as with
+  an underlying that has had no market data. A check of such a future is rejected with `NO_PRICE`.
 - **Runs:** when inputs have changed and the interval that the scenario set names has passed, every replica notes a
   *cut*: the inputs so far and the cluster's time. The leader computes the newest cut on a thread of its own and
   publishes the run.
-- **Queries** for an account or the book are answered from the last run completed before the query.
-- **Trade checks** ask what a trade would do to an account's value at risk and expected shortfall. The leader answers
-  with the prices of the newest cut that it has computed, which the reply names, and with every fill sequenced before
-  the check. The instrument need not be held. The reply gives the figures; comparing them with a limit, and stopping the
-  order, is up to whoever asked. Two checks at once do not count each other's trades: only fills change a position.
+- **Live figures:** beside the runs, every replica keeps the figures of all accounts up to date with each message, so
+  that a new leader has them at once. Moves of a price of less than 0.05 % are left out until they add up to that, and
+  options are valued at a time about 10 s old at most. They are not replicated, and each reply names its time and up to
+  which message it has every price.
+- **Queries** for an account or the book are answered from the live figures. If those lack something, such as the price
+  of a future that the account holds, the answer is of the last run completed before the query, which its `cut` tells.
+- **Trade checks** ask what a trade would do to an account's value at risk and expected shortfall. They are answered
+  from the live figures too, with every fill and definition sequenced before the check, and with prices that are usually
+  a millisecond old at most. The instrument need not be held. If something held cannot be valued, only checks that
+  depend on it lack figures. After a change of the scenario set, checks wait until the leader has made its figures. The
+  reply gives the figures and a *decision* by the account's [limits and status](#accounts-and-limits); stopping the
+  order is up to whoever asked. A check can also [open an order](#open-orders), which later checks then count.
 - **Failover:** a run counts once all of it is on the log, and then for every replica. A new leader computes the newest
   cut again if its run is missing, and answers the queries and trade checks that lack a reply. The leaders may have different backends.
 - **Without a working GPU** the server uses the CPU, and the run says so.
 
-`risk_feed` publishes a synthetic portfolio with moving prices, queries the book, checks trades, and prints what comes back.
+### Accounts and limits
+
+- **`AccountDefinition`** gives an account its limits of value at risk and expected shortfall, and the account above it,
+  such as a customer's or a desk's. An account's limit is of itself and everything below it together, so that one position
+  can hedge another. The book can have limits too.
+- **`AccountStatusChange`** makes an account and everything below it, or the whole book, `ACTIVE`, `CLOSING_ONLY` (only
+  trades that bring a position closer to zero) or `BLOCKED`. It is apart from the definition, so that no change of a
+  limit lifts a block. A block is answered at once, without figures.
+- **A trade is rejected** if it takes a figure over a limit, or further over it, at any level. One that lowers the risk is
+  allowed over the limit too. The reply names the account whose limit or status it was, or the book.
+- **An account that is not defined** may not trade: its checks are rejected, though they have figures. Define accounts
+  before relying on the decision.
+- **Fills always count**, whatever the limits and statuses say. Those are for trade checks alone: a run or a query does
+  not tell whether an account is over its limit, or give the figures of accounts together.
+
+In the library, `breachOf()` in `RiskLimits.hpp` is the rule by which a limit is broken.
+
+### How long a check takes
+
+In the server, without the way through the log, with 10,000 scenarios, 50 accounts, about 4,800 positions, options on
+100 stocks and limits on the account and its parent, in microseconds on an Apple M1 Pro:
+
+| | No open orders: p50 | p99 | p99.9 | 500 open orders: p50 | p99 | p99.9 |
+|---|---|---|---|---|---|---|
+| A check, after a new price and a fill | 102 | 118 | 128 | 145 | 164 | 177 |
+| A check that opens an order | 109 | 164 | 166 | 113 | 179 | 181 |
+| The first check after a run | 81 | 128 | 130 | 90 | 184 | 189 |
+
+Without open orders, a query of an account takes 38/64/122 (p50/p99/p99.9) and one of the book 44/70/96. The first check
+that a new leader answers takes 60/91/102.
+
+The figures are kept up to date as the log comes in. New prices are worked out by half of the processor's threads,
+several underlyings at a time and the options of one shared out. A check does not wait for that: it uses the prices that
+are ready, and `cut` in its reply says up to which message all are in. If an underlying gets several prices meanwhile,
+only the newest counts. With a price that moves by 0.2 %, and without open orders:
+
+| | 9 options on the stock: p50 | p99 | p99.9 | 5,000 instruments on one underlying: p50 | p99 | p99.9 |
+|---|---|---|---|---|---|---|
+| From the price until it counts | 630 | 927 | 1,039 | 59,211 | 66,500 | 66,620 |
+| Of that on the log's thread, when it arrives | 6 | 12 | 16 | 617 | 716 | 841 |
+| and when it is ready | 87 | 184 | 232 | 253 | 337 | 352 |
+
+Other work on the log's thread:
+
+| | No open orders: p50 | p99 | p99.9 | 500 open orders: p50 | p99 | p99.9 |
+|---|---|---|---|---|---|---|
+| A fill | 16 | 21 | 60 | 16 | 19 | 23 |
+| Taking over a run | 31 | 860 | 870 | 30 | 1,278 | 1,281 |
+
+The first price of an underlying that is held already, and those of futures, are taken in at once. Every 10 s or so the
+worker makes the figures anew at the present time, which delays a run that comes meanwhile by about 0.1 s. Trades are
+priced in single precision, as `FastCpuBackend` does, whichever backend the leader has.
+
+### Open orders
+
+- **To open an order** give its `TradeCheck` an `orderId` that no other open order has, whoever sent it. If the reply is
+  `ACCEPTED`, the order counts against the limits of its account, of those above it and of the book. Two checks at the
+  same time do not find the same room. A check without an `orderId` is a question and takes no room.
+- **An order ends** when it is filled, by `Fill` messages with its `orderId`, or by `OrderClosed` when it is canceled,
+  refused or expires. Orders do not expire here and blocking an account does not close them, so whoever sends orders has
+  to close every one that is not filled, also after a crash. To change an order, close it and check the new one.
+- **Orders are counted at their worst:** in every scenario, all those that would lose by being filled. One that would gain
+  is not counted, because it may never be filled. So an open sale gives no room to buy. As long as what is held is within
+  a limit, it stays there whichever of the accepted orders are filled, at the prices of the check. Of parts of orders this
+  is certain for the expected shortfall only.
+- **Over a limit** an account may trade back if it is what it holds that is over it. If it is only the orders, close some.
+- **`CLOSING_ONLY`** counts the open orders too, so that two of them cannot close the same position.
+
+`risk_feed` publishes a synthetic portfolio with moving prices, queries the book, opens and closes orders, and prints what
+comes back.
 
 ```sh
 cmake -B cmake-build-release -DCMAKE_BUILD_TYPE=Release -DRISKERON_BUILD_SERVER=ON   # CMake 3.30 or later, and Java

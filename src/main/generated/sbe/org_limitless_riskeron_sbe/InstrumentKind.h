@@ -36,6 +36,7 @@ public:
         UNDERLYING = static_cast<std::uint8_t>(0),
         CALL = static_cast<std::uint8_t>(1),
         PUT = static_cast<std::uint8_t>(2),
+        FUTURE = static_cast<std::uint8_t>(3),
         NULL_VALUE = static_cast<std::uint8_t>(255)
     };
 
@@ -46,6 +47,7 @@ public:
             case static_cast<std::uint8_t>(0): return UNDERLYING;
             case static_cast<std::uint8_t>(1): return CALL;
             case static_cast<std::uint8_t>(2): return PUT;
+            case static_cast<std::uint8_t>(3): return FUTURE;
             case static_cast<std::uint8_t>(255): return NULL_VALUE;
         }
 
@@ -59,6 +61,7 @@ public:
             case UNDERLYING: return "UNDERLYING";
             case CALL: return "CALL";
             case PUT: return "PUT";
+            case FUTURE: return "FUTURE";
             case NULL_VALUE: return "NULL_VALUE";
         }
 

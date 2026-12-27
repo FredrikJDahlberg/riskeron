@@ -32,13 +32,18 @@ void validate(const Portfolio& portfolio, const Market& market)
         const auto& instrument = portfolio.instruments[i];
         require(instrument.underlying < market.size(), "unknown underlying", i);
         require(std::isfinite(instrument.multiplier) && instrument.multiplier > 0.0, "multiplier must be positive", i);
-        if (instrument.type != InstrumentType::Underlying)
+        if (instrument.type == InstrumentType::Underlying)
         {
-            require(instrument.type == InstrumentType::Call || instrument.type == InstrumentType::Put,
-                    "unknown instrument type", i);
-            require(std::isfinite(instrument.strike) && instrument.strike > 0.0, "strike must be positive", i);
-            require(std::isfinite(instrument.expiryYears), "expiry must be finite", i);
+            continue;
         }
+        require(std::isfinite(instrument.expiryYears), "expiry must be finite", i);
+        if (instrument.type == InstrumentType::Future)
+        {
+            require(std::isfinite(instrument.price) && instrument.price > 0.0, "a future's price must be positive", i);
+            continue;
+        }
+        require(isOption(instrument.type), "unknown instrument type", i);
+        require(std::isfinite(instrument.strike) && instrument.strike > 0.0, "strike must be positive", i);
     }
     for (std::size_t i = 0; i < portfolio.positions.size(); ++i)
     {

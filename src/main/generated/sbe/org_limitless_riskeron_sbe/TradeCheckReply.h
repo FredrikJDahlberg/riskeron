@@ -93,6 +93,8 @@
 #define SBE_NULLVALUE_UINT64 (std::numeric_limits<std::uint64_t>::max)()
 
 
+#include "CheckDecision.h"
+#include "AccountStatus.h"
 #include "MessageHeader.h"
 #include "Scope.h"
 #include "RunStatus.h"
@@ -122,10 +124,10 @@ private:
     }
 
 public:
-    static constexpr std::uint16_t SBE_BLOCK_LENGTH = static_cast<std::uint16_t>(121);
+    static constexpr std::uint16_t SBE_BLOCK_LENGTH = static_cast<std::uint16_t>(143);
     static constexpr std::uint16_t SBE_TEMPLATE_ID = static_cast<std::uint16_t>(12);
     static constexpr std::uint16_t SBE_SCHEMA_ID = static_cast<std::uint16_t>(260);
-    static constexpr std::uint16_t SBE_SCHEMA_VERSION = static_cast<std::uint16_t>(2);
+    static constexpr std::uint16_t SBE_SCHEMA_VERSION = static_cast<std::uint16_t>(4);
     static constexpr const char* SBE_SEMANTIC_VERSION = "1.0";
 
     enum MetaAttribute
@@ -180,7 +182,7 @@ public:
 
     SBE_NODISCARD static SBE_CONSTEXPR std::uint16_t sbeBlockLength() SBE_NOEXCEPT
     {
-        return static_cast<std::uint16_t>(121);
+        return static_cast<std::uint16_t>(143);
     }
 
     SBE_NODISCARD static SBE_CONSTEXPR std::uint64_t sbeBlockAndHeaderLength() SBE_NOEXCEPT
@@ -200,7 +202,7 @@ public:
 
     SBE_NODISCARD static SBE_CONSTEXPR std::uint16_t sbeSchemaVersion() SBE_NOEXCEPT
     {
-        return static_cast<std::uint16_t>(2);
+        return static_cast<std::uint16_t>(4);
     }
 
     SBE_NODISCARD static const char *sbeSemanticVersion() SBE_NOEXCEPT
@@ -1421,6 +1423,346 @@ public:
         return *this;
     }
 
+    SBE_NODISCARD static const char *decisionMetaAttribute(const MetaAttribute metaAttribute) SBE_NOEXCEPT
+    {
+        switch (metaAttribute)
+        {
+            case MetaAttribute::PRESENCE: return "required";
+            default: return "";
+        }
+    }
+
+    static SBE_CONSTEXPR std::uint16_t decisionId() SBE_NOEXCEPT
+    {
+        return 18;
+    }
+
+    SBE_NODISCARD static SBE_CONSTEXPR std::uint64_t decisionSinceVersion() SBE_NOEXCEPT
+    {
+        return 3;
+    }
+
+    SBE_NODISCARD bool decisionInActingVersion() SBE_NOEXCEPT
+    {
+        return m_actingVersion >= decisionSinceVersion();
+    }
+
+    SBE_NODISCARD static SBE_CONSTEXPR std::size_t decisionEncodingOffset() SBE_NOEXCEPT
+    {
+        return 121;
+    }
+
+    SBE_NODISCARD static SBE_CONSTEXPR std::size_t decisionEncodingLength() SBE_NOEXCEPT
+    {
+        return 1;
+    }
+
+    SBE_NODISCARD std::uint8_t decisionRaw() const SBE_NOEXCEPT
+    {
+        if (m_actingVersion < 3)
+        {
+            return static_cast<std::uint8_t>(255);
+        }
+
+        std::uint8_t val;
+        std::memcpy(&val, m_buffer + m_offset + 121, sizeof(std::uint8_t));
+        return (val);
+    }
+
+    SBE_NODISCARD CheckDecision::Value decision() const
+    {
+        if (m_actingVersion < 3)
+        {
+            return CheckDecision::NULL_VALUE;
+        }
+
+        std::uint8_t val;
+        std::memcpy(&val, m_buffer + m_offset + 121, sizeof(std::uint8_t));
+        return CheckDecision::get((val));
+    }
+
+    TradeCheckReply &decision(const CheckDecision::Value value) SBE_NOEXCEPT
+    {
+        std::uint8_t val = (value);
+        std::memcpy(m_buffer + m_offset + 121, &val, sizeof(std::uint8_t));
+        return *this;
+    }
+
+    SBE_NODISCARD static const char *decidingScopeMetaAttribute(const MetaAttribute metaAttribute) SBE_NOEXCEPT
+    {
+        switch (metaAttribute)
+        {
+            case MetaAttribute::PRESENCE: return "required";
+            default: return "";
+        }
+    }
+
+    static SBE_CONSTEXPR std::uint16_t decidingScopeId() SBE_NOEXCEPT
+    {
+        return 19;
+    }
+
+    SBE_NODISCARD static SBE_CONSTEXPR std::uint64_t decidingScopeSinceVersion() SBE_NOEXCEPT
+    {
+        return 3;
+    }
+
+    SBE_NODISCARD bool decidingScopeInActingVersion() SBE_NOEXCEPT
+    {
+        return m_actingVersion >= decidingScopeSinceVersion();
+    }
+
+    SBE_NODISCARD static SBE_CONSTEXPR std::size_t decidingScopeEncodingOffset() SBE_NOEXCEPT
+    {
+        return 122;
+    }
+
+    SBE_NODISCARD static SBE_CONSTEXPR std::size_t decidingScopeEncodingLength() SBE_NOEXCEPT
+    {
+        return 1;
+    }
+
+    SBE_NODISCARD std::uint8_t decidingScopeRaw() const SBE_NOEXCEPT
+    {
+        if (m_actingVersion < 3)
+        {
+            return static_cast<std::uint8_t>(255);
+        }
+
+        std::uint8_t val;
+        std::memcpy(&val, m_buffer + m_offset + 122, sizeof(std::uint8_t));
+        return (val);
+    }
+
+    SBE_NODISCARD Scope::Value decidingScope() const
+    {
+        if (m_actingVersion < 3)
+        {
+            return Scope::NULL_VALUE;
+        }
+
+        std::uint8_t val;
+        std::memcpy(&val, m_buffer + m_offset + 122, sizeof(std::uint8_t));
+        return Scope::get((val));
+    }
+
+    TradeCheckReply &decidingScope(const Scope::Value value) SBE_NOEXCEPT
+    {
+        std::uint8_t val = (value);
+        std::memcpy(m_buffer + m_offset + 122, &val, sizeof(std::uint8_t));
+        return *this;
+    }
+
+    SBE_NODISCARD static const char *decidingAccountIdMetaAttribute(const MetaAttribute metaAttribute) SBE_NOEXCEPT
+    {
+        switch (metaAttribute)
+        {
+            case MetaAttribute::PRESENCE: return "required";
+            default: return "";
+        }
+    }
+
+    static SBE_CONSTEXPR std::uint16_t decidingAccountIdId() SBE_NOEXCEPT
+    {
+        return 20;
+    }
+
+    SBE_NODISCARD static SBE_CONSTEXPR std::uint64_t decidingAccountIdSinceVersion() SBE_NOEXCEPT
+    {
+        return 3;
+    }
+
+    SBE_NODISCARD bool decidingAccountIdInActingVersion() SBE_NOEXCEPT
+    {
+        return m_actingVersion >= decidingAccountIdSinceVersion();
+    }
+
+    SBE_NODISCARD static SBE_CONSTEXPR std::size_t decidingAccountIdEncodingOffset() SBE_NOEXCEPT
+    {
+        return 123;
+    }
+
+    static SBE_CONSTEXPR std::uint32_t decidingAccountIdNullValue() SBE_NOEXCEPT
+    {
+        return SBE_NULLVALUE_UINT32;
+    }
+
+    static SBE_CONSTEXPR std::uint32_t decidingAccountIdMinValue() SBE_NOEXCEPT
+    {
+        return UINT32_C(0x0);
+    }
+
+    static SBE_CONSTEXPR std::uint32_t decidingAccountIdMaxValue() SBE_NOEXCEPT
+    {
+        return UINT32_C(0xfffffffe);
+    }
+
+    static SBE_CONSTEXPR std::size_t decidingAccountIdEncodingLength() SBE_NOEXCEPT
+    {
+        return 4;
+    }
+
+    SBE_NODISCARD std::uint32_t decidingAccountId() const SBE_NOEXCEPT
+    {
+        if (m_actingVersion < 3)
+        {
+            return UINT32_C(0xffffffff);
+        }
+
+        std::uint32_t val;
+        std::memcpy(&val, m_buffer + m_offset + 123, sizeof(std::uint32_t));
+        return SBE_LITTLE_ENDIAN_ENCODE_32(val);
+    }
+
+    TradeCheckReply &decidingAccountId(const std::uint32_t value) SBE_NOEXCEPT
+    {
+        std::uint32_t val = SBE_LITTLE_ENDIAN_ENCODE_32(value);
+        std::memcpy(m_buffer + m_offset + 123, &val, sizeof(std::uint32_t));
+        return *this;
+    }
+
+    SBE_NODISCARD static const char *decidingRiskMetaAttribute(const MetaAttribute metaAttribute) SBE_NOEXCEPT
+    {
+        switch (metaAttribute)
+        {
+            case MetaAttribute::PRESENCE: return "optional";
+            default: return "";
+        }
+    }
+
+    static SBE_CONSTEXPR std::uint16_t decidingRiskId() SBE_NOEXCEPT
+    {
+        return 21;
+    }
+
+    SBE_NODISCARD static SBE_CONSTEXPR std::uint64_t decidingRiskSinceVersion() SBE_NOEXCEPT
+    {
+        return 3;
+    }
+
+    SBE_NODISCARD bool decidingRiskInActingVersion() SBE_NOEXCEPT
+    {
+        return m_actingVersion >= decidingRiskSinceVersion();
+    }
+
+    SBE_NODISCARD static SBE_CONSTEXPR std::size_t decidingRiskEncodingOffset() SBE_NOEXCEPT
+    {
+        return 127;
+    }
+
+    static SBE_CONSTEXPR double decidingRiskNullValue() SBE_NOEXCEPT
+    {
+        return SBE_DOUBLE_NAN;
+    }
+
+    static SBE_CONSTEXPR double decidingRiskMinValue() SBE_NOEXCEPT
+    {
+        return -1.7976931348623157E308;
+    }
+
+    static SBE_CONSTEXPR double decidingRiskMaxValue() SBE_NOEXCEPT
+    {
+        return 1.7976931348623157E308;
+    }
+
+    static SBE_CONSTEXPR std::size_t decidingRiskEncodingLength() SBE_NOEXCEPT
+    {
+        return 8;
+    }
+
+    SBE_NODISCARD double decidingRisk() const SBE_NOEXCEPT
+    {
+        if (m_actingVersion < 3)
+        {
+            return SBE_DOUBLE_NAN;
+        }
+
+        union sbe_double_as_uint_u val;
+        std::memcpy(&val, m_buffer + m_offset + 127, sizeof(double));
+        val.uint_value = SBE_LITTLE_ENDIAN_ENCODE_64(val.uint_value);
+        return val.fp_value;
+    }
+
+    TradeCheckReply &decidingRisk(const double value) SBE_NOEXCEPT
+    {
+        union sbe_double_as_uint_u val;
+        val.fp_value = value;
+        val.uint_value = SBE_LITTLE_ENDIAN_ENCODE_64(val.uint_value);
+        std::memcpy(m_buffer + m_offset + 127, &val, sizeof(double));
+        return *this;
+    }
+
+    SBE_NODISCARD static const char *decidingLimitMetaAttribute(const MetaAttribute metaAttribute) SBE_NOEXCEPT
+    {
+        switch (metaAttribute)
+        {
+            case MetaAttribute::PRESENCE: return "optional";
+            default: return "";
+        }
+    }
+
+    static SBE_CONSTEXPR std::uint16_t decidingLimitId() SBE_NOEXCEPT
+    {
+        return 22;
+    }
+
+    SBE_NODISCARD static SBE_CONSTEXPR std::uint64_t decidingLimitSinceVersion() SBE_NOEXCEPT
+    {
+        return 3;
+    }
+
+    SBE_NODISCARD bool decidingLimitInActingVersion() SBE_NOEXCEPT
+    {
+        return m_actingVersion >= decidingLimitSinceVersion();
+    }
+
+    SBE_NODISCARD static SBE_CONSTEXPR std::size_t decidingLimitEncodingOffset() SBE_NOEXCEPT
+    {
+        return 135;
+    }
+
+    static SBE_CONSTEXPR double decidingLimitNullValue() SBE_NOEXCEPT
+    {
+        return SBE_DOUBLE_NAN;
+    }
+
+    static SBE_CONSTEXPR double decidingLimitMinValue() SBE_NOEXCEPT
+    {
+        return -1.7976931348623157E308;
+    }
+
+    static SBE_CONSTEXPR double decidingLimitMaxValue() SBE_NOEXCEPT
+    {
+        return 1.7976931348623157E308;
+    }
+
+    static SBE_CONSTEXPR std::size_t decidingLimitEncodingLength() SBE_NOEXCEPT
+    {
+        return 8;
+    }
+
+    SBE_NODISCARD double decidingLimit() const SBE_NOEXCEPT
+    {
+        if (m_actingVersion < 3)
+        {
+            return SBE_DOUBLE_NAN;
+        }
+
+        union sbe_double_as_uint_u val;
+        std::memcpy(&val, m_buffer + m_offset + 135, sizeof(double));
+        val.uint_value = SBE_LITTLE_ENDIAN_ENCODE_64(val.uint_value);
+        return val.fp_value;
+    }
+
+    TradeCheckReply &decidingLimit(const double value) SBE_NOEXCEPT
+    {
+        union sbe_double_as_uint_u val;
+        val.fp_value = value;
+        val.uint_value = SBE_LITTLE_ENDIAN_ENCODE_64(val.uint_value);
+        std::memcpy(m_buffer + m_offset + 135, &val, sizeof(double));
+        return *this;
+    }
+
 public:
     TradeCheckReply &sbeSetAllFields(
         const std::int64_t checkSeqNo,
@@ -1439,7 +1781,12 @@ public:
         const double theta,
         const std::uint32_t accountId,
         const std::uint32_t instrumentId,
-        const CheckStatus::Value status
+        const CheckStatus::Value status,
+        const CheckDecision::Value decision,
+        const Scope::Value decidingScope,
+        const std::uint32_t decidingAccountId,
+        const double decidingRisk,
+        const double decidingLimit
     )
     {
         this->checkSeqNo(checkSeqNo);
@@ -1459,6 +1806,11 @@ public:
         this->accountId(accountId);
         this->instrumentId(instrumentId);
         this->status(status);
+        this->decision(decision);
+        this->decidingScope(decidingScope);
+        this->decidingAccountId(decidingAccountId);
+        this->decidingRisk(decidingRisk);
+        this->decidingLimit(decidingLimit);
         return *this;
     }
 
@@ -1545,6 +1897,26 @@ friend std::basic_ostream<CharT, Traits> & operator << (
     builder << ", ";
     builder << R"("status": )";
     builder << '"' << writer.status() << '"';
+
+    builder << ", ";
+    builder << R"("decision": )";
+    builder << '"' << writer.decision() << '"';
+
+    builder << ", ";
+    builder << R"("decidingScope": )";
+    builder << '"' << writer.decidingScope() << '"';
+
+    builder << ", ";
+    builder << R"("decidingAccountId": )";
+    builder << +writer.decidingAccountId();
+
+    builder << ", ";
+    builder << R"("decidingRisk": )";
+    builder << +writer.decidingRisk();
+
+    builder << ", ";
+    builder << R"("decidingLimit": )";
+    builder << +writer.decidingLimit();
 
     builder << '}';
 

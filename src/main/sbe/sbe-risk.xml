@@ -9,7 +9,7 @@
 <sbe:messageSchema xmlns:sbe="http://fixprotocol.io/2016/sbe"
                    package="org.limitless.riskeron.sbe"
                    id="260"
-                   version="2"
+                   version="4"
                    semanticVersion="1.0"
                    description="Inputs and results of the risk engine"
                    byteOrder="littleEndian">
@@ -29,6 +29,7 @@
             <validValue name="UNDERLYING">0</validValue>
             <validValue name="CALL">1</validValue>
             <validValue name="PUT">2</validValue>
+            <validValue name="FUTURE" sinceVersion="4">3</validValue>
         </enum>
         <enum name="Scope" encodingType="uint8">
             <validValue name="ACCOUNT">0</validValue>
@@ -48,12 +49,29 @@
             <validValue name="NO_RESULT" description="The inputs are incomplete, or cannot be computed">1</validValue>
             <validValue name="UNKNOWN_INSTRUMENT">2</validValue>
             <validValue name="NO_SHOCK" description="The scenario set lacks the instrument's underlying">3</validValue>
+            <validValue name="NO_PRICE" sinceVersion="4" description="A future that has had no FuturePrice">4</validValue>
+        </enum>
+        <enum name="AccountStatus" encodingType="uint8" sinceVersion="3">
+            <validValue name="ACTIVE">0</validValue>
+            <validValue name="CLOSING_ONLY" description="Only trades that bring a position closer to zero">1</validValue>
+            <validValue name="BLOCKED" description="No trades">2</validValue>
+        </enum>
+        <enum name="CheckDecision" encodingType="uint8" sinceVersion="3">
+            <validValue name="ACCEPTED">0</validValue>
+            <validValue name="NO_FIGURES" description="Rejected, because the status of the check is not OK">1</validValue>
+            <validValue name="UNKNOWN_ACCOUNT" description="Rejected, because the account is not defined">2</validValue>
+            <validValue name="ACCOUNT_BLOCKED">3</validValue>
+            <validValue name="ACCOUNT_CLOSING_ONLY" description="The trade does not only close a position">4</validValue>
+            <validValue name="VALUE_AT_RISK_LIMIT">5</validValue>
+            <validValue name="EXPECTED_SHORTFALL_LIMIT">6</validValue>
+            <validValue name="DUPLICATE_ORDER" description="An order with this id is open">7</validValue>
         </enum>
     </types>
 
     <!-- Inputs. An unusable one is skipped by every replica alike. -->
 
-    <!-- Defines an instrument, or redefines it. An UNDERLYING ignores strike and expiry. -->
+    <!-- Defines an instrument, or redefines it. An UNDERLYING ignores strike and expiry, a FUTURE the strike.
+         A future of another underlying than before, or that was something else, needs a new price. -->
     <sbe:message name="InstrumentDefinition" id="1">
         <field name="instrumentId" id="1" type="uint32"/>
         <field name="underlyingId" id="2" type="uint32"/>
@@ -104,6 +122,8 @@
         <field name="price" id="3" type="double"/>
         <field name="accountId" id="4" type="uint32"/>
         <field name="instrumentId" id="5" type="uint32"/>
+        <field name="orderId" id="6" type="uint64" presence="optional" sinceVersion="3"
+               description="The order it is of, if a TradeCheck opened it"/>
     </sbe:message>
 
     <!-- A run: Started, a RiskResult for each account and one for the book, Completed. Its results count once it is
@@ -139,14 +159,17 @@
         <field name="status" id="3" type="RunStatus"/>
     </sbe:message>
 
-    <!-- Answered from the last run completed before the query. -->
+    <!-- Answered from the leader's live figures, or from the last run completed before the query if those lack
+         something. -->
     <sbe:message name="RiskQuery" id="9">
         <field name="correlationId" id="1" type="uint64"/>
         <field name="accountId" id="2" type="uint32" description="Ignored for the book"/>
         <field name="scope" id="3" type="Scope"/>
     </sbe:message>
 
-    <!-- Sent under the query's sourceId and connectionId. The figures and the run's fields are 0 unless status is OK. -->
+    <!-- Sent under the query's sourceId and connectionId. The figures include every price up to the clusterSeqNo cut,
+         but for moves of less than 0.05 %, and maybe later messages; those of a run end there. Options are valued at
+         valuationTimeNs. All are 0 unless status is OK. -->
     <sbe:message name="RiskQueryReply" id="10">
         <field name="querySeqNo" id="1" type="int64" description="The query's clusterSeqNo"/>
         <field name="correlationId" id="2" type="uint64"/>
@@ -165,17 +188,24 @@
     </sbe:message>
 
     <!-- Asks what a trade would do to its account's risk. The trade is not made. An account without positions is one
-         that is empty. -->
+         that is empty. With an orderId it asks to open an order: once a reply that is ACCEPTED is on the log, the order
+         counts against the limits until it is filled or closed. No two open orders may have the same id, whoever sent
+         them. -->
     <sbe:message name="TradeCheck" id="11" sinceVersion="2">
         <field name="correlationId" id="1" type="uint64"/>
         <field name="quantity" id="2" type="int64" description="The change of the position, negative for a sale"/>
         <field name="accountId" id="3" type="uint32"/>
         <field name="instrumentId" id="4" type="uint32"/>
+        <field name="orderId" id="5" type="uint64" presence="optional" sinceVersion="3"
+               description="Null for a question alone"/>
     </sbe:message>
 
-    <!-- Sent under the check's sourceId and connectionId. Prices are those of the cut; positions include every fill
-         before the check, and maybe some after it. The cut may be one that has no run. Value and Greeks are the trade's own. The figures, the cut and its
-         time are 0 unless status is OK. -->
+    <!-- Sent under the check's sourceId and connectionId. The figures include every fill and definition before the
+         check, and maybe some after it, and every price up to the clusterSeqNo cut, and maybe some after that. Moves of
+         a price of less than 0.05 % are left out until they add up to that. cut need not be that of a run. Options are
+         valued at valuationTimeNs. Value and Greeks are the trade's own. The figures leave out open orders. They, the
+         cut and its time are 0 unless status is OK. Everything but ACCEPTED is a rejection. It is by the definitions
+         and statuses at the time of the reply. -->
     <sbe:message name="TradeCheckReply" id="12" sinceVersion="2">
         <field name="checkSeqNo" id="1" type="int64" description="The check's clusterSeqNo"/>
         <field name="correlationId" id="2" type="uint64"/>
@@ -194,5 +224,50 @@
         <field name="accountId" id="15" type="uint32"/>
         <field name="instrumentId" id="16" type="uint32"/>
         <field name="status" id="17" type="CheckStatus"/>
+        <field name="decision" id="18" type="CheckDecision" sinceVersion="3"/>
+        <field name="decidingScope" id="19" type="Scope" sinceVersion="3"
+               description="ACCOUNT, or BOOK if it was the book's limit or status that rejected the trade"/>
+        <field name="decidingAccountId" id="20" type="uint32" sinceVersion="3"
+               description="Whose limit or status rejected the trade: the account or one above it; 0 for the book"/>
+        <field name="decidingRisk" id="21" type="double" presence="optional" sinceVersion="3"
+               description="What the limited figure could become, with the open orders that would make it worse; null
+                            unless a limit rejected the trade"/>
+        <field name="decidingLimit" id="22" type="double" presence="optional" sinceVersion="3"/>
+    </sbe:message>
+
+    <!-- Defines an account, or redefines it. A limit is of the account together with every account below it, or of the
+         book with all there is. A trade may not take a figure over its limit, nor further over it, whichever of the open
+         orders are filled. Trades of an account
+         that is not defined are rejected; fills count whatever the account. -->
+    <sbe:message name="AccountDefinition" id="13" sinceVersion="3">
+        <field name="valueAtRisk99Limit" id="1" type="double" presence="optional"
+               description="Null is no limit"/>
+        <field name="expectedShortfall975Limit" id="2" type="double" presence="optional"
+               description="Null is no limit"/>
+        <field name="accountId" id="3" type="uint32" description="Ignored for the book"/>
+        <field name="parentId" id="4" type="uint32" presence="optional"
+               description="The account above it, already defined; null for none. Ignored for the book"/>
+        <field name="scope" id="5" type="Scope"/>
+    </sbe:message>
+
+    <!-- Holds for the account and every account below it, or for all of them, until the next one. Of several the strictest
+         holds. A definition does not change it, and it may come before the definition. -->
+    <sbe:message name="AccountStatusChange" id="14" sinceVersion="3">
+        <field name="accountId" id="1" type="uint32" description="Ignored for the book"/>
+        <field name="scope" id="2" type="Scope"/>
+        <field name="status" id="3" type="AccountStatus"/>
+    </sbe:message>
+
+    <!-- The order will not be filled any further: it was canceled, refused or has expired. If its check has no reply yet,
+         no order is opened. -->
+    <sbe:message name="OrderClosed" id="15" sinceVersion="3">
+        <field name="orderId" id="1" type="uint64"/>
+    </sbe:message>
+
+    <!-- An input: a future's own price, for one that is defined. The book has no figures while a future without a price is
+         held. -->
+    <sbe:message name="FuturePrice" id="16" sinceVersion="4">
+        <field name="price" id="1" type="double"/>
+        <field name="instrumentId" id="2" type="uint32"/>
     </sbe:message>
 </sbe:messageSchema>

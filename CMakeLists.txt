@@ -43,9 +43,12 @@ add_library(riskeron STATIC
         ${MAIN_PATH}/ReferenceBackend.cpp
         ${MAIN_PATH}/RiskAttribution.cpp
         ${MAIN_PATH}/RiskEngine.cpp
+        ${MAIN_PATH}/RiskLimits.cpp
+        ${MAIN_PATH}/ScenarioPricer.cpp
         ${MAIN_PATH}/Scenarios.cpp
         ${MAIN_PATH}/Stress.cpp
         ${MAIN_PATH}/SyntheticPortfolio.cpp
+        ${MAIN_PATH}/detail/PriceBlock.cpp
         ${MAIN_PATH}/detail/SinglePrecision.cpp)
 add_library(riskeron::riskeron ALIAS riskeron)
 target_include_directories(riskeron PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp>)
@@ -71,7 +74,7 @@ if(RISKERON_METAL)
     target_compile_definitions(riskeron PUBLIC RISKERON_METAL=1)
 endif()
 
-# Only this file is built for more than the baseline processor. The two -fno options say that nothing reads errno or
+# Only these files are built for more than the baseline processor. The two -fno options say that nothing reads errno or
 # floating-point traps, without which the pricing loop is not vectorized. -ffast-math stays off: it may reorder sums.
 set(RISKERON_FAST_OPTIONS -O3 -fno-math-errno -fno-trapping-math)
 # GCC fuses multiplications and additions as each loop suits it, so an option without a shock could be rounded another
@@ -82,15 +85,18 @@ endif()
 if(RISKERON_ARCH)
     list(APPEND RISKERON_FAST_OPTIONS -march=${RISKERON_ARCH})
 endif()
-set_source_files_properties(${MAIN_PATH}/FastCpuBackend.cpp PROPERTIES COMPILE_OPTIONS "${RISKERON_FAST_OPTIONS}")
+set_source_files_properties(${MAIN_PATH}/FastCpuBackend.cpp ${MAIN_PATH}/detail/PriceBlock.cpp PROPERTIES COMPILE_OPTIONS "${RISKERON_FAST_OPTIONS}")
 
 # The risk server's logic, still without seqeron: it takes messages as bytes. The codecs are generated, so SYSTEM.
 add_library(riskeron_server_core STATIC
+        ${MAIN_PATH}/server/Accounts.cpp
+        ${MAIN_PATH}/server/Executor.cpp
+        ${MAIN_PATH}/server/OpenOrders.cpp
         ${MAIN_PATH}/server/RiskServer.cpp
         ${MAIN_PATH}/server/RiskState.cpp
         ${MAIN_PATH}/server/RiskWorker.cpp
-        ${MAIN_PATH}/server/SyntheticFeed.cpp
-        ${MAIN_PATH}/server/TradeChecker.cpp)
+        ${MAIN_PATH}/server/ScenarioBook.cpp
+        ${MAIN_PATH}/server/SyntheticFeed.cpp)
 target_link_libraries(riskeron_server_core PUBLIC riskeron)
 target_include_directories(riskeron_server_core SYSTEM PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/main/generated/sbe>)
@@ -127,10 +133,16 @@ if(RISKERON_BUILD_TESTS)
             ${TEST_PATH}/QuantLibTest.cpp
             ${TEST_PATH}/RiskAttributionTest.cpp
             ${TEST_PATH}/RiskEngineTest.cpp
+            ${TEST_PATH}/RiskLimitsTest.cpp
+            ${TEST_PATH}/ScenarioPricerTest.cpp
             ${TEST_PATH}/ScenariosTest.cpp
             ${TEST_PATH}/StressTest.cpp
+            ${TEST_PATH}/server/AccountsTest.cpp
+            ${TEST_PATH}/server/ExecutorTest.cpp
+            ${TEST_PATH}/server/OpenOrdersTest.cpp
             ${TEST_PATH}/server/RiskServerTest.cpp
-            ${TEST_PATH}/server/RiskStateTest.cpp)
+            ${TEST_PATH}/server/RiskStateTest.cpp
+            ${TEST_PATH}/server/ScenarioBookTest.cpp)
     target_link_libraries(riskeron_tests PRIVATE riskeron_server_core GTest::gtest_main)
     # GoogleTest's own headers warn with recent versions of Clang.
     include(CheckCXXCompilerFlag)

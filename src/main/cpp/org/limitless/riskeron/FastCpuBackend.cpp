@@ -5,15 +5,14 @@
 #include <atomic>
 #include <thread>
 
+#include "org/limitless/riskeron/detail/PriceBlock.hpp"
 #include "org/limitless/riskeron/detail/SinglePrecision.hpp"
-#include "org/limitless/riskeron/kernel/OptionKernel.hpp"
 
 namespace org::limitless::riskeron {
 
 namespace {
 
-// Small enough that a block of shocks and results stays in the first-level cache.
-constexpr std::size_t BLOCK = 512;
+constexpr std::size_t BLOCK = detail::PRICE_BLOCK;
 
 struct Holding
 {
@@ -29,17 +28,6 @@ struct PricedInstrument
     std::size_t firstHolding;
     std::size_t endHolding;
 };
-
-// Always a full block: a fixed count lets the compiler drop the scalar remainder, whose rounding could differ.
-void priceBlock(const pricing::OptionTerms& source, const float* __restrict spotLogReturn,
-                const float* __restrict spotReturn, const float* __restrict volatilityFactor, float* __restrict pnl)
-{
-    const pricing::OptionTerms terms = source;
-    for (std::size_t i = 0; i < BLOCK; ++i)
-    {
-        pnl[i] = pricing::optionPnl(terms, spotLogReturn[i], spotReturn[i], volatilityFactor[i]);
-    }
-}
 
 void addScaled(double* __restrict total, const float* __restrict pnl, const double scale, const std::size_t count)
 {
@@ -85,9 +73,8 @@ PnlMatrix FastCpuBackend::computePnl(const Portfolio& portfolio, const Market& m
         if (offsets[i] != offsets[i + 1])
         {
             auto terms = detail::termsOf(instrument, market[instrument.underlying]);
-            terms.baseValue = pricing::optionValue(terms, 0.0f, 0.0f, 1.0f);
-            priced.push_back({ terms, instrument.underlying, instrument.type != InstrumentType::Underlying, offsets[i],
-                               offsets[i + 1] });
+            detail::setBaseValue(terms);
+            priced.push_back({ terms, instrument.underlying, isOption(instrument.type), offsets[i], offsets[i + 1] });
         }
     }
 
@@ -98,7 +85,6 @@ PnlMatrix FastCpuBackend::computePnl(const Portfolio& portfolio, const Market& m
 
     const auto work = [&] {
         std::array<float, BLOCK> pnl;
-        std::array<float, BLOCK> padded[3];
         for (std::size_t block = nextBlock++; block < blockCount; block = nextBlock++)
         {
             const std::size_t first = block * BLOCK;
@@ -110,21 +96,8 @@ PnlMatrix FastCpuBackend::computePnl(const Portfolio& portfolio, const Market& m
                 const float* unitPnl = spotReturn;
                 if (instrument.isOption)
                 {
-                    const float* spotLogReturn = shocks.spotLogReturn.data() + offset;
-                    const float* volatilityFactor = shocks.volatilityFactor.data() + offset;
-                    if (count < BLOCK)
-                    {
-                        const float* const sources[] = { spotLogReturn, spotReturn, volatilityFactor };
-                        for (std::size_t k = 0; k < 3; ++k)
-                        {
-                            padded[k].fill(0.0f);
-                            std::copy_n(sources[k], count, padded[k].begin());
-                        }
-                        spotLogReturn = padded[0].data();
-                        spotReturn = padded[1].data();
-                        volatilityFactor = padded[2].data();
-                    }
-                    priceBlock(instrument.terms, spotLogReturn, spotReturn, volatilityFactor, pnl.data());
+                    detail::priceBlock(instrument.terms, shocks.spotLogReturn.data() + offset, spotReturn,
+                                       shocks.volatilityFactor.data() + offset, count, pnl.data());
                     unitPnl = pnl.data();
                 }
                 for (std::size_t h = instrument.firstHolding; h < instrument.endHolding; ++h)

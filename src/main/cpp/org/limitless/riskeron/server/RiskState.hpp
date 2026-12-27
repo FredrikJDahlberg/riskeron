@@ -12,6 +12,8 @@
 #include "org/limitless/riskeron/Model.hpp"
 #include "org/limitless/riskeron/RiskEngine.hpp"
 #include "org/limitless/riskeron/Scenarios.hpp"
+#include "org/limitless/riskeron/server/Accounts.hpp"
+#include "org/limitless/riskeron/server/OpenOrders.hpp"
 
 namespace org::limitless::riskeron::server {
 
@@ -39,21 +41,35 @@ struct RiskInputs
 {
     std::map<std::uint32_t, ListedInstrument> instruments;
     std::map<std::uint32_t, UnderlyingMarket> market;
+    std::map<std::uint32_t, double> futurePrices;                              // by instrument, only of futures
     std::map<std::pair<std::uint32_t, std::uint32_t>, std::int64_t> positions; // of account and instrument; 0 stays
     std::shared_ptr<const ScenarioParameters> scenarios;                       // null until a set is complete
 
-    /** Whether there is a market and a shock for every instrument held, and a market for every other shock. */
+    /** Whether every instrument held can be valued, and there is a market for every shock. */
     [[nodiscard]] bool canBeValued() const;
 
-    /** Whether there are positions too, and so something for a run. */
-    [[nodiscard]] bool isComplete() const
+    /** Whether there are scenarios with a shock for the instrument, and a price if it is a future. */
+    [[nodiscard]] bool canBeValued(const std::uint32_t instrumentId) const
     {
-        return !positions.empty() && canBeValued();
+        return hasShock(instrumentId) && hasPrice(instrumentId);
     }
+
+    /** @param instrumentId one that is defined, here and below */
+    [[nodiscard]] bool hasShock(std::uint32_t instrumentId) const;
+
+    /** False only for a future that has had no price. */
+    [[nodiscard]] bool hasPrice(std::uint32_t instrumentId) const;
 };
 
-/** @param underlying its index in the market */
+/**
+ * @param underlying  its index in the market
+ * @param futurePrice ignored unless it is a future
+ */
 [[nodiscard]] Instrument instrumentOf(const ListedInstrument& listed, std::uint32_t underlying,
+                                      std::int64_t valuationTimeNs, double futurePrice);
+
+/** Of the instrument with this id. */
+[[nodiscard]] Instrument instrumentOf(const RiskInputs& inputs, std::uint32_t instrumentId, std::uint32_t underlying,
                                       std::int64_t valuationTimeNs);
 
 /** The inputs of a run in the library's terms. */
@@ -93,13 +109,6 @@ struct RiskRun
     }
 };
 
-/** Of all accounts together, or of one. */
-struct RiskSubject
-{
-    bool isBook = false;
-    std::uint32_t accountId = 0;
-};
-
 /** Where a reply goes. */
 struct Requester
 {
@@ -127,7 +136,7 @@ struct AnsweredQuery
     AccountRisk risk;
 };
 
-/** A question what a trade would do. Its answer is the leader's to compute. */
+/** A question what a trade would do, or whether an order may be opened. Its answer is the leader's to compute. */
 struct TradeCheck
 {
     Requester requester;
@@ -135,6 +144,7 @@ struct TradeCheck
     std::uint32_t accountId = 0;
     std::uint32_t instrumentId = 0;
     std::int64_t quantity = 0;
+    std::optional<std::uint64_t> orderId; // of an order to open; none for a question alone
 };
 
 /**
@@ -155,7 +165,9 @@ class RiskState
 
     bool onInstrument(std::int64_t seqNo, std::uint32_t instrumentId, const ListedInstrument& instrument);
     bool onMarket(std::int64_t seqNo, std::uint32_t underlyingId, const UnderlyingMarket& market);
-    bool onFill(std::int64_t seqNo, std::uint32_t accountId, std::uint32_t instrumentId, std::int64_t quantity);
+    bool onFuturePrice(std::int64_t seqNo, std::uint32_t instrumentId, double price);
+    bool onFill(std::int64_t seqNo, std::uint32_t accountId, std::uint32_t instrumentId, std::int64_t quantity,
+                std::optional<std::uint64_t> orderId = std::nullopt);
 
     /**
      * Replaces the scenarios in use, at once if there are no correlations to wait for.
@@ -167,6 +179,12 @@ class RiskState
 
     /** @param offset how many correlations of the set came before these */
     bool onCorrelations(std::int64_t seqNo, std::uint32_t setId, std::uint32_t offset, std::span<const double> values);
+
+    // Accounts. They change no figure, so they make no cut due. A fill counts whatever they say.
+
+    bool onAccount(std::uint32_t accountId, const AccountDefinition& definition);
+    bool onBookLimits(const RiskLimits& limits);
+    void onStatus(const RiskSubject& subject, TradingStatus status);
 
     /** The cluster's clock. Makes a cut if one is due and the inputs have changed since the last. */
     void onTime(std::int64_t clusterTimeNs);
@@ -189,7 +207,12 @@ class RiskState
                  const RiskSubject& subject);
     void onReply(std::int64_t querySeqNo);
     void onCheck(std::int64_t seqNo, const TradeCheck& check);
-    void onCheckReply(std::int64_t checkSeqNo);
+
+    /** @param accepted opens the order, if the check was for one */
+    void onCheckReply(std::int64_t checkSeqNo, bool accepted = false);
+
+    /** Closes an order, or keeps it from being opened if its check has no reply yet. */
+    void onOrderClosed(std::uint64_t orderId);
 
     /** The newest cut, if it has no completed run yet; else null. */
     [[nodiscard]] const Cut* pendingCut() const
@@ -229,6 +252,22 @@ class RiskState
         return *m_inputs;
     }
 
+    /** What inputs().canBeValued() says, without looking through them. */
+    [[nodiscard]] bool canBeValued() const
+    {
+        return m_canBeValued;
+    }
+
+    [[nodiscard]] const Accounts& accounts() const
+    {
+        return m_accounts;
+    }
+
+    [[nodiscard]] const OpenOrders& orders() const
+    {
+        return m_orders;
+    }
+
     /** The whole state. Equal states give equal bytes. */
     [[nodiscard]] std::vector<std::uint8_t> serialize() const;
 
@@ -246,9 +285,16 @@ class RiskState
     // The inputs, to change: a copy first if a cut was made of them.
     RiskInputs& change(std::int64_t seqNo);
 
+    void install(std::int64_t seqNo, ScenarioParameters parameters);
+
     std::shared_ptr<RiskInputs> m_inputs;
+    // Of the inputs. Not in a snapshot, because it follows from them. Every change that can affect it updates it: a new
+    // price of a known underlying or a fill of a known position cannot, and those are nearly all there are.
+    bool m_canBeValued = false;
     // Whether a cut has them. Whoever got the cut may still read them, on another thread, when it has its run.
     bool m_isInCut = false;
+    Accounts m_accounts; // not in the inputs: a run does without them
+    OpenOrders m_orders; // nor are these
     std::optional<IncomingScenarios> m_incoming;
     std::int64_t m_lastInputSeqNo = 0;
     Cut m_cut;                       // without inputs once it has a completed run

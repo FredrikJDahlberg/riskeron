@@ -3,12 +3,17 @@
 #include <cstdint>
 #include <span>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
+#include "org_limitless_riskeron_sbe/AccountDefinition.h"
+#include "org_limitless_riskeron_sbe/AccountStatusChange.h"
 #include "org_limitless_riskeron_sbe/Fill.h"
+#include "org_limitless_riskeron_sbe/FuturePrice.h"
 #include "org_limitless_riskeron_sbe/InstrumentDefinition.h"
 #include "org_limitless_riskeron_sbe/MarketData.h"
 #include "org_limitless_riskeron_sbe/MessageHeader.h"
+#include "org_limitless_riskeron_sbe/OrderClosed.h"
 #include "org_limitless_riskeron_sbe/RiskQuery.h"
 #include "org_limitless_riskeron_sbe/RiskQueryReply.h"
 #include "org_limitless_riskeron_sbe/RiskResult.h"
@@ -65,7 +70,7 @@ class Decoder
     template<typename Message>
     [[nodiscard]] Message decode() const
     {
-        if (m_blockLength < Message::sbeBlockLength())
+        if (m_blockLength < requiredBlockLength<Message>())
         {
             throw std::runtime_error("block too short");
         }
@@ -74,6 +79,27 @@ class Decoder
     }
 
   private:
+    // A log can have messages from before a field was added. Such a field is then null.
+    template<typename Message>
+    [[nodiscard]] std::size_t requiredBlockLength() const
+    {
+        if constexpr (std::is_same_v<Message, sbe::TradeCheckReply>)
+        {
+            if (m_version < Message::decisionSinceVersion())
+            {
+                return Message::decisionEncodingOffset();
+            }
+        }
+        if constexpr (std::is_same_v<Message, sbe::Fill> || std::is_same_v<Message, sbe::TradeCheck>)
+        {
+            if (m_version < Message::orderIdSinceVersion())
+            {
+                return Message::orderIdEncodingOffset();
+            }
+        }
+        return Message::sbeBlockLength();
+    }
+
     std::span<const char> m_bytes;
     std::uint16_t m_blockLength;
     std::uint16_t m_templateId;

@@ -63,7 +63,7 @@ using ScenarioSource = std::function<ScenarioSet(std::span<const Market> past)>;
  *
  * @param history  the market of each day, all of the same underlyings, with prices adjusted for splits
  * @param firstDay the first to compute a value at risk for: how many days the source needs before it
- * @throws std::invalid_argument for unusable inputs, or without a day after the first
+ * @throws std::invalid_argument for unusable inputs, for futures, or without a day after the first
  */
 [[nodiscard]] BacktestReport backtest(Backend& backend, const Portfolio& portfolio, std::span<const Market> history,
                                       std::size_t firstDay, const ScenarioSource& scenariosOf);

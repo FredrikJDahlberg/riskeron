@@ -21,7 +21,8 @@ struct Shocks
 
 /**
  * The kernel's terms for an instrument, all but baseValue: the processor that prices the shocks has to compute that
- * too, or no shock would not give exactly no P&L. The underlying itself becomes a forward plus an option worth nothing.
+ * too, or no shock would not give exactly no P&L. The underlying itself, or a future, becomes a forward plus an option
+ * worth nothing.
  */
 [[nodiscard]] pricing::OptionTerms termsOf(const Instrument& instrument, const UnderlyingMarket& market);
 

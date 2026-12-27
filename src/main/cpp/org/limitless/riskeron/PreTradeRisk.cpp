@@ -28,9 +28,9 @@ void addPnl(const std::span<double> pnl, const Instrument& instrument, const dou
     const auto& base = market[instrument.underlying];
     const auto logReturn = scenarios.spotLogReturn(instrument.underlying);
     const double size = quantity * instrument.multiplier;
-    if (instrument.type == InstrumentType::Underlying)
+    if (!isOption(instrument.type))
     {
-        const double value = size * base.spot;
+        const double value = size * valuate(instrument, base).delta * base.spot;
         for (std::size_t scenario = 0; scenario < pnl.size(); ++scenario)
         {
             pnl[scenario] += value * std::expm1(logReturn[scenario]);
