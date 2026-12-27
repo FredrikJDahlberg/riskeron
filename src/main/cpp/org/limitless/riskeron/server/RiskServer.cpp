@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -75,6 +76,58 @@ sbe::CheckStatus::Value statusOf(const CheckAnswer::Status status)
     return sbe::CheckStatus::NO_SHOCK;
 }
 
+TradingStatus statusOf(const sbe::AccountStatus::Value status)
+{
+    switch (status)
+    {
+        case sbe::AccountStatus::ACTIVE:
+            return TradingStatus::Active;
+        case sbe::AccountStatus::CLOSING_ONLY:
+            return TradingStatus::ClosingOnly;
+        case sbe::AccountStatus::BLOCKED:
+            return TradingStatus::Blocked;
+        default:
+            throw std::runtime_error("no account status");
+    }
+}
+
+sbe::CheckDecision::Value codeOf(const Decision::Verdict verdict)
+{
+    switch (verdict)
+    {
+        case Decision::Verdict::Accepted:
+            return sbe::CheckDecision::ACCEPTED;
+        case Decision::Verdict::NoFigures:
+            break;
+        case Decision::Verdict::UnknownAccount:
+            return sbe::CheckDecision::UNKNOWN_ACCOUNT;
+        case Decision::Verdict::Blocked:
+            return sbe::CheckDecision::ACCOUNT_BLOCKED;
+        case Decision::Verdict::ClosingOnly:
+            return sbe::CheckDecision::ACCOUNT_CLOSING_ONLY;
+        case Decision::Verdict::ValueAtRiskLimit:
+            return sbe::CheckDecision::VALUE_AT_RISK_LIMIT;
+        case Decision::Verdict::ExpectedShortfallLimit:
+            return sbe::CheckDecision::EXPECTED_SHORTFALL_LIMIT;
+        case Decision::Verdict::DuplicateOrder:
+            return sbe::CheckDecision::DUPLICATE_ORDER;
+    }
+    return sbe::CheckDecision::NO_FIGURES;
+}
+
+template<typename Message>
+std::optional<std::uint64_t> orderIdOf(Message& message)
+{
+    const std::uint64_t id = message.orderId();
+    return id != Message::orderIdNullValue() ? std::optional(id) : std::nullopt;
+}
+
+// The null of an optional double is not a number.
+std::optional<double> limitOf(const double value)
+{
+    return std::isnan(value) ? std::nullopt : std::optional(value);
+}
+
 template<typename Message>
 void putExposure(Message& message, const Exposure& exposure)
 {
@@ -130,9 +183,12 @@ bool RiskServer::apply(const LogMessage& message)
     {
         case sbe::InstrumentDefinition::sbeTemplateId(): {
             auto body = decoder.decode<sbe::InstrumentDefinition>();
-            return m_state.onInstrument(
+            const bool applied = m_state.onInstrument(
                 seqNo, body.instrumentId(),
                 { typeOf(body.kind()), body.underlyingId(), body.strike(), body.multiplier(), body.expiryNs() });
+            m_lastInstrument = seqNo;
+            forgetGroups();
+            return applied;
         }
         case sbe::MarketData::sbeTemplateId(): {
             auto body = decoder.decode<sbe::MarketData>();
@@ -170,7 +226,34 @@ bool RiskServer::apply(const LogMessage& message)
         }
         case sbe::Fill::sbeTemplateId(): {
             auto body = decoder.decode<sbe::Fill>();
-            return m_state.onFill(seqNo, body.accountId(), body.instrumentId(), body.quantity());
+            if (!m_state.onFill(seqNo, body.accountId(), body.instrumentId(), body.quantity(), orderIdOf(body)))
+            {
+                return false;
+            }
+            m_lastFills.insert_or_assign(body.accountId(), seqNo);
+            if (m_checker != nullptr)
+            {
+                m_checker->onFill(body.accountId());
+            }
+            return true;
+        }
+        case sbe::AccountDefinition::sbeTemplateId(): {
+            auto body = decoder.decode<sbe::AccountDefinition>();
+            const auto subject = subjectOf(body.scope(), body.accountId());
+            const RiskLimits limits{ limitOf(body.valueAtRisk99Limit()), limitOf(body.expectedShortfall975Limit()) };
+            const auto parentId = body.parentId() != sbe::AccountDefinition::parentIdNullValue()
+                                      ? std::optional(body.parentId())
+                                      : std::nullopt;
+            const bool applied = subject.isBook ? m_state.onBookLimits(limits)
+                                                : m_state.onAccount(subject.accountId, { parentId, limits });
+            m_accountsNow.reset();
+            forgetGroups();
+            return applied;
+        }
+        case sbe::AccountStatusChange::sbeTemplateId(): {
+            auto body = decoder.decode<sbe::AccountStatusChange>();
+            m_state.onStatus(subjectOf(body.scope(), body.accountId()), statusOf(body.status()));
+            return true;
         }
         case sbe::RiskRunStarted::sbeTemplateId(): {
             auto body = decoder.decode<sbe::RiskRunStarted>();
@@ -209,14 +292,52 @@ bool RiskServer::apply(const LogMessage& message)
                                      body.correlationId(),
                                      body.accountId(),
                                      body.instrumentId(),
-                                     body.quantity() });
+                                     body.quantity(),
+                                     orderIdOf(body) });
             return true;
         }
-        case sbe::TradeCheckReply::sbeTemplateId():
-            m_state.onCheckReply(decoder.decode<sbe::TradeCheckReply>().checkSeqNo());
+        case sbe::TradeCheckReply::sbeTemplateId(): {
+            auto body = decoder.decode<sbe::TradeCheckReply>();
+            m_state.onCheckReply(body.checkSeqNo(), body.decision() == sbe::CheckDecision::ACCEPTED);
+            return true;
+        }
+        case sbe::OrderClosed::sbeTemplateId():
+            m_state.onOrderClosed(decoder.decode<sbe::OrderClosed>().orderId());
             return true;
         default:
             return true; // of a later version
+    }
+}
+
+void RiskServer::forgetGroups()
+{
+    if (m_checker != nullptr)
+    {
+        m_checker->forgetGroups();
+    }
+}
+
+CheckContext RiskServer::contextOfChecks()
+{
+    if (m_accountsNow == nullptr)
+    {
+        m_accountsNow = std::make_shared<const Accounts>(m_state.accounts());
+    }
+    return { m_accountsNow, updatedOrders().quantities() };
+}
+
+void RiskServer::adopt(RunOutput& output)
+{
+    m_checker = std::move(output.checks);
+    m_isCheckerNew = true;
+    if (output.accounts != m_accountsNow || m_lastInstrument > m_checker->cut())
+    {
+        m_checker->forgetGroups();
+    }
+    std::erase_if(m_lastFills, [&](const auto& fill) { return fill.second <= m_checker->cut(); });
+    for (const auto& [accountId, seqNo] : m_lastFills)
+    {
+        m_checker->onFill(accountId);
     }
 }
 
@@ -233,6 +354,7 @@ void RiskServer::onLeadershipChanged(const bool leading)
     m_submittedCut = NOTHING;
     m_repliedQuery = NOTHING;
     m_repliedCheck = NOTHING;
+    m_accepted.clear();
     m_checker.reset();
     m_isCheckerNew = false;
     m_isCheckerDue = false;
@@ -250,7 +372,7 @@ int RiskServer::doWork()
     int work = 0;
     if (const Cut* const cut = m_state.pendingCut(); cut != nullptr && cut->seqNo > m_submittedCut)
     {
-        m_worker.submit(*cut, m_term);
+        m_worker.submit(*cut, contextOfChecks(), m_term);
         m_submittedCut = cut->seqNo;
         ++work;
     }
@@ -265,8 +387,7 @@ int RiskServer::doWork()
             m_isCheckerDue = false;
             if (output->checks != nullptr)
             {
-                m_checker = std::move(output->checks);
-                m_isCheckerNew = true;
+                adopt(*output);
             }
             if (!output->isForChecks)
             {
@@ -336,6 +457,12 @@ int RiskServer::answerCheck()
             .accountId(check.accountId)
             .instrumentId(check.instrumentId)
             .status(statusOf(answer->status));
+        const auto& decision = answer->decision;
+        reply.decision(codeOf(decision.verdict))
+            .decidingScope(scopeOf(decision.subject))
+            .decidingAccountId(decision.subject.accountId)
+            .decidingRisk(decision.breach ? decision.breach->risk : sbe::TradeCheckReply::decidingRiskNullValue())
+            .decidingLimit(decision.breach ? decision.breach->limit : sbe::TradeCheckReply::decidingLimitNullValue());
         putExposure(reply, answer->impact.trade);
     });
     if (!m_publisher.reply(check.requester, message))
@@ -343,6 +470,10 @@ int RiskServer::answerCheck()
         return 0;
     }
     m_repliedCheck = seqNo;
+    if (check.orderId && answer->decision.verdict == Decision::Verdict::Accepted)
+    {
+        m_accepted.insert(seqNo);
+    }
     m_isCheckerNew = false;
     m_checkerFailed = false;
     return 1;
@@ -350,27 +481,74 @@ int RiskServer::answerCheck()
 
 std::optional<CheckAnswer> RiskServer::answerTo(const TradeCheck& check)
 {
-    const auto& inputs = m_state.inputs();
-    if (!inputs.canBeValued())
+    const auto& orders = updatedOrders();
+    // First, so that a block needs neither figures nor the time to compute them.
+    const auto& positions = m_state.inputs().positions;
+    const auto held = positions.find({ check.accountId, check.instrumentId });
+    if (const auto forbidden =
+            m_state.accounts().forbidden(check.accountId, held != positions.end() ? held->second : 0,
+                                         orders.quantityOf(check.accountId, check.instrumentId), check.quantity))
     {
-        return CheckAnswer{ .status = CheckAnswer::Status::NoResult, .impact = {} };
+        return CheckAnswer{ .status = CheckAnswer::Status::NoResult, .impact = {}, .decision = *forbidden };
+    }
+    const auto reject = [&](const Decision::Verdict verdict) {
+        return CheckAnswer{ .status = CheckAnswer::Status::NoResult,
+                            .impact = {},
+                            .decision = { verdict, { false, check.accountId }, {} } };
+    };
+    if (check.orderId && orders.contains(*check.orderId))
+    {
+        return reject(Decision::Verdict::DuplicateOrder);
+    }
+    if (check.orderId && !orders.hasRoomFor({ check.accountId, check.instrumentId, check.quantity }))
+    {
+        return reject(Decision::Verdict::NoFigures); // it could not be kept track of
+    }
+    auto answer = figuresOf(check, orders);
+    if (answer && !m_state.accounts().isDefined(check.accountId))
+    {
+        answer->decision = { Decision::Verdict::UnknownAccount, { false, check.accountId }, {} };
+    }
+    else if (answer && answer->status != CheckAnswer::Status::Ok)
+    {
+        answer->decision = { Decision::Verdict::NoFigures, { false, check.accountId }, {} };
+    }
+    return answer;
+}
+
+std::optional<CheckAnswer> RiskServer::figuresOf(const TradeCheck& check, const OpenOrders& orders)
+{
+    const auto& inputs = m_state.inputs();
+    if (!m_state.canBeValued())
+    {
+        return CheckAnswer{ .status = CheckAnswer::Status::NoResult, .impact = {}, .decision = {} };
     }
     const auto listed = inputs.instruments.find(check.instrumentId);
     if (listed == inputs.instruments.end())
     {
-        return CheckAnswer{ .status = CheckAnswer::Status::UnknownInstrument, .impact = {} };
+        return CheckAnswer{ .status = CheckAnswer::Status::UnknownInstrument, .impact = {}, .decision = {} };
     }
     if (std::ranges::count(inputs.scenarios->underlyingIds, listed->second.underlyingId) == 0)
     {
-        return CheckAnswer{ .status = CheckAnswer::Status::NoShock, .impact = {} };
+        return CheckAnswer{ .status = CheckAnswer::Status::NoShock, .impact = {}, .decision = {} };
+    }
+    // Without a shock for what an order may trade there is no telling what it does, and no checker ever would.
+    if (!std::ranges::all_of(orders.quantities(), [&](const auto& open) {
+            const auto underlyingId = inputs.instruments.at(open.first.second).underlyingId;
+            return std::ranges::count(inputs.scenarios->underlyingIds, underlyingId) != 0;
+        }))
+    {
+        return CheckAnswer{ .status = CheckAnswer::Status::NoResult, .impact = {}, .decision = {} };
     }
     if (m_checker != nullptr && !isCheckerOutdated())
     {
         try
         {
-            if (const auto impact = m_checker->check(check.accountId, check.instrumentId, check.quantity, inputs))
+            if (const auto checked = m_checker->check(check.accountId, check.instrumentId, check.quantity, inputs,
+                                                      m_state.accounts(), orders.quantities()))
             {
-                return CheckAnswer{ CheckAnswer::Status::Ok, m_checker->cut(), m_checker->valuationTimeNs(), *impact };
+                return CheckAnswer{ CheckAnswer::Status::Ok, m_checker->cut(), m_checker->valuationTimeNs(),
+                                    checked->impact, decisionOf(check.accountId, checked->levels) };
             }
         }
         catch (const std::exception& error)
@@ -378,20 +556,42 @@ std::optional<CheckAnswer> RiskServer::answerTo(const TradeCheck& check)
             // Let out, it would end this leader, and then the next one, which has the same check to answer.
             std::fprintf(stderr, "# trade check failed: %s\n", error.what());
             m_checker.reset(); // it may have added a part of the account's fills
-            return CheckAnswer{ .status = CheckAnswer::Status::NoResult, .impact = {} };
+            return CheckAnswer{ .status = CheckAnswer::Status::NoResult, .impact = {}, .decision = {} };
         }
     }
     if (m_checkerFailed)
     {
-        return CheckAnswer{ .status = CheckAnswer::Status::NoResult, .impact = {} };
+        return CheckAnswer{ .status = CheckAnswer::Status::NoResult, .impact = {}, .decision = {} };
     }
     // Never while a cut waits for its run: the worker keeps only the newest result, and the run must not be lost.
     if (!m_isCheckerDue && m_state.pendingCut() == nullptr && m_clusterTimeNs != 0)
     {
-        m_worker.submit(m_state.cutForChecks(m_clusterTimeNs), m_term);
+        m_worker.submit(m_state.cutForChecks(m_clusterTimeNs), contextOfChecks(), m_term);
         m_isCheckerDue = true;
     }
     return std::nullopt;
+}
+
+// Without the accepted ones, two checks that are answered before the first reply is on the log would each find room for
+// itself alone. If the lead is lost, so are those replies, and the next leader decides anew.
+const OpenOrders& RiskServer::updatedOrders()
+{
+    const auto& checks = m_state.openChecks();
+    std::erase_if(m_accepted, [&](const std::int64_t seqNo) { return !checks.contains(seqNo); });
+    if (m_accepted.empty())
+    {
+        return m_state.orders();
+    }
+    m_ordersWithAccepted = m_state.orders();
+    for (const std::int64_t seqNo : m_accepted)
+    {
+        // Without an id it was closed in the meantime.
+        if (const auto& check = checks.at(seqNo); check.orderId)
+        {
+            m_ordersWithAccepted.open(*check.orderId, { check.accountId, check.instrumentId, check.quantity });
+        }
+    }
+    return m_ordersWithAccepted;
 }
 
 // Runs replace the checker as inputs change, but there are none without positions, and none that can be computed when
@@ -481,6 +681,10 @@ void RiskServer::onRestore(const std::span<const std::uint8_t> record, const std
     {
         m_state = RiskState::deserialize(std::span(m_snapshot).subspan(sizeof length));
         m_snapshot = {};
+        // Whatever came after the cut may have been one, so that adopt() has the sums made anew.
+        m_lastInstrument = m_state.lastInputSeqNo();
+        m_lastFills.clear();
+        m_accountsNow.reset();
     }
 }
 

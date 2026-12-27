@@ -1,10 +1,13 @@
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <deque>
 #include <map>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <thread>
+#include <tuple>
 
 #include <gtest/gtest.h>
 
@@ -29,9 +32,9 @@ class ManualWorker final : public Worker
     explicit ManualWorker(const BackendFactory& createBackend) : m_calculator(createBackend)
     {}
 
-    void submit(const Cut& cut, const std::uint64_t term) override
+    void submit(const Cut& cut, const CheckContext& context, const std::uint64_t term) override
     {
-        m_waiting = { cut, term };
+        m_waiting = { cut, context, term };
         m_hasWaiting = true;
     }
 
@@ -44,13 +47,13 @@ class ManualWorker final : public Worker
     {
         if (std::exchange(m_hasWaiting, false))
         {
-            m_finished = m_calculator.compute(m_waiting.first, m_waiting.second);
+            m_finished = std::apply([&](const auto&... job) { return m_calculator.compute(job...); }, m_waiting);
         }
     }
 
   private:
     CutCalculator m_calculator;
-    std::pair<Cut, std::uint64_t> m_waiting;
+    std::tuple<Cut, CheckContext, std::uint64_t> m_waiting;
     bool m_hasWaiting = false;
     std::optional<RunOutput> m_finished;
 };
@@ -251,13 +254,15 @@ class RiskServerTest : public testing::Test
     }
 
     static void check(FakeCluster& cluster, const std::uint64_t correlationId, const std::uint32_t accountId,
-                      const std::uint32_t instrumentId, const std::int64_t quantity)
+                      const std::uint32_t instrumentId, const std::int64_t quantity,
+                      const std::uint64_t orderId = sbe::TradeCheck::orderIdNullValue())
     {
         cluster.sequence({ 0, FEED, 9, encoded<sbe::TradeCheck>([&](sbe::TradeCheck& message) {
                                message.correlationId(correlationId)
                                    .accountId(accountId)
                                    .instrumentId(instrumentId)
-                                   .quantity(quantity);
+                                   .quantity(quantity)
+                                   .orderId(orderId);
                            }) });
     }
 
@@ -269,6 +274,10 @@ class RiskServerTest : public testing::Test
         double after;
         double shortfallAfter;
         double delta;
+        sbe::CheckDecision::Value decision;
+        RiskSubject decider;
+        double risk;
+        double limit;
     };
 
     // By correlationId. Fails if a check has two.
@@ -283,19 +292,108 @@ class RiskServerTest : public testing::Test
                                    reply.valueAtRisk99Before(),
                                    reply.valueAtRisk99After(),
                                    reply.expectedShortfall975After(),
-                                   reply.delta() };
+                                   reply.delta(),
+                                   reply.decision(),
+                                   { reply.decidingScope() == sbe::Scope::BOOK, reply.decidingAccountId() },
+                                   reply.decidingRisk(),
+                                   reply.decidingLimit() };
             EXPECT_TRUE(replies.emplace(reply.correlationId(), checked).second);
         });
         return replies;
     }
 
     static void fill(FakeCluster& cluster, const std::uint32_t accountId, const std::uint32_t instrumentId,
-                     const std::int64_t quantity)
+                     const std::int64_t quantity, const std::uint64_t orderId = sbe::Fill::orderIdNullValue())
     {
         cluster.sequence({ 0, FEED, -1, encoded<sbe::Fill>([&](sbe::Fill& message) {
-                               message.fillId(0).quantity(quantity).price(1.0).accountId(accountId).instrumentId(
-                                   instrumentId);
+                               message.fillId(0)
+                                   .quantity(quantity)
+                                   .price(1.0)
+                                   .accountId(accountId)
+                                   .instrumentId(instrumentId)
+                                   .orderId(orderId);
                            }) });
+    }
+
+    static void define(FakeCluster& cluster, const std::uint32_t accountId, const std::optional<std::uint32_t> parentId,
+                       const RiskLimits& limits, const sbe::Scope::Value scope = sbe::Scope::ACCOUNT)
+    {
+        using Message = sbe::AccountDefinition;
+        cluster.sequence(
+            { 0, FEED, -1, encoded<Message>([&](Message& message) {
+                  message.accountId(accountId)
+                      .parentId(parentId.value_or(Message::parentIdNullValue()))
+                      .valueAtRisk99Limit(limits.valueAtRisk99.value_or(Message::valueAtRisk99LimitNullValue()))
+                      .expectedShortfall975Limit(
+                          limits.expectedShortfall975.value_or(Message::expectedShortfall975LimitNullValue()))
+                      .scope(scope);
+              }) });
+    }
+
+    static void setStatus(FakeCluster& cluster, const RiskSubject& subject, const sbe::AccountStatus::Value status)
+    {
+        cluster.sequence({ 0, FEED, -1, encoded<sbe::AccountStatusChange>([&](sbe::AccountStatusChange& message) {
+                               message.accountId(subject.accountId)
+                                   .scope(subject.isBook ? sbe::Scope::BOOK : sbe::Scope::ACCOUNT)
+                                   .status(status);
+                           }) });
+    }
+
+    // Checks a trade and waits for the answer.
+    static Checked checked(FakeCluster& cluster, const std::uint32_t accountId, const std::uint32_t instrumentId,
+                           const std::int64_t quantity)
+    {
+        const std::uint64_t id = checkReplies(cluster).size() + 1;
+        check(cluster, id, accountId, instrumentId, quantity);
+        cluster.settle();
+        return checkReplies(cluster).at(id);
+    }
+
+    static void close(FakeCluster& cluster, const std::uint64_t orderId)
+    {
+        cluster.sequence(
+            { 0, FEED, -1, encoded<sbe::OrderClosed>([&](sbe::OrderClosed& message) { message.orderId(orderId); }) });
+    }
+
+    // Asks to open an order and waits for the answer.
+    static Checked ordered(FakeCluster& cluster, const std::uint64_t orderId, const std::uint32_t accountId,
+                           const std::uint32_t instrumentId, const std::int64_t quantity)
+    {
+        const std::uint64_t id = checkReplies(cluster).size() + 1;
+        check(cluster, id, accountId, instrumentId, quantity, orderId);
+        cluster.settle();
+        return checkReplies(cluster).at(id);
+    }
+
+    // What the reference gives for accounts together once one of them has made a trade.
+    static double valueAtRiskOf(const RiskState& state, const std::vector<std::uint32_t>& accountIds,
+                                const std::uint32_t instrumentId, const std::int64_t quantity)
+    {
+        return tailOf(state, accountIds, { { instrumentId, quantity } }).valueAtRisk99;
+    }
+
+    // The same for any trades of theirs.
+    static TailRisk tailOf(const RiskState& state, const std::vector<std::uint32_t>& accountIds,
+                           const std::vector<std::pair<std::uint32_t, std::int64_t>>& trades)
+    {
+        const Cut now = state.cutForChecks(START + SECOND);
+        auto inputs = *now.inputs;
+        inputs.positions.clear();
+        for (const auto& [key, held] : now.inputs->positions)
+        {
+            if (std::ranges::count(accountIds, key.first) != 0)
+            {
+                inputs.positions[{ 1, key.second }] += held;
+            }
+        }
+        for (const auto& [instrumentId, quantity] : trades)
+        {
+            inputs.positions[{ 1, instrumentId }] += quantity;
+        }
+        const auto output = CutCalculator(reference).compute(
+            { now.seqNo, now.valuationTimeNs, std::make_shared<const RiskInputs>(inputs), false }, {}, 1);
+        EXPECT_TRUE(output.failure.empty());
+        return output.report.book.tail;
     }
 
     // A set for the three underlyings in which every correlation is the same.
@@ -334,7 +432,7 @@ class RiskServerTest : public testing::Test
         auto inputs = *cut.inputs;
         inputs.positions[{ accountId, instrumentId }] += quantity;
         const auto output = CutCalculator(reference).compute(
-            { cut.seqNo, cut.valuationTimeNs, std::make_shared<const RiskInputs>(inputs), false }, 1);
+            { cut.seqNo, cut.valuationTimeNs, std::make_shared<const RiskInputs>(inputs), false }, {}, 1);
         EXPECT_TRUE(output.failure.empty());
         const auto found = std::ranges::find(output.accountIds, accountId);
         return output.report.accounts.at(static_cast<std::size_t>(found - output.accountIds.begin()));
@@ -562,7 +660,7 @@ TEST_F(RiskServerTest, ASnapshotAndTheRestOfTheLogGiveTheSameState)
         {
             feed(*cluster, 7);
             query(*cluster, i, m_feed.accountId(i % 4));
-            check(*cluster, i, m_feed.accountId(i % 4), 5, 3);
+            check(*cluster, i, m_feed.accountId(i % 4), 5, 3, static_cast<std::uint64_t>(cluster->log.size()));
             cluster->heartbeat();
             cluster->settle();
         }
@@ -679,11 +777,11 @@ TEST_F(RiskServerTest, WhateverStopsAComputationFailsTheRunOnly)
     auto inputs = *cut.inputs;
     inputs.instruments.clear(); // so that a lookup throws out_of_range
     CutCalculator calculator(fastCpu);
-    const auto failed =
-        calculator.compute({ cut.seqNo, cut.valuationTimeNs, std::make_shared<const RiskInputs>(inputs), false }, 1);
+    const auto failed = calculator.compute(
+        { cut.seqNo, cut.valuationTimeNs, std::make_shared<const RiskInputs>(inputs), false }, {}, 1);
     EXPECT_FALSE(failed.failure.empty());
     EXPECT_EQ(failed.cut, cut.seqNo);
-    EXPECT_TRUE(calculator.compute(cut, 1).failure.empty());
+    EXPECT_TRUE(calculator.compute(cut, {}, 1).failure.empty());
 }
 
 TEST_F(RiskServerTest, ThreadedWorkerComputesWhileInputsArrive)
@@ -705,7 +803,7 @@ TEST_F(RiskServerTest, ThreadedWorkerComputesWhileInputsArrive)
         cluster.heartbeat();
         const Cut cut = *cluster.leader().state().pendingCut();
         cuts.emplace(cut.seqNo, cut);
-        worker->submit(cut, 1);
+        worker->submit(cut, {}, 1);
         feed(cluster, 10); // changes the inputs while the worker reads the cut's
         collect();
     }
@@ -721,11 +819,11 @@ TEST_F(RiskServerTest, ThreadedWorkerComputesWhileInputsArrive)
     CutCalculator calculator(fastCpu);
     for (const auto& output : outputs)
     {
-        const auto expected = calculator.compute(cuts.at(output.cut), 1);
+        const auto expected = calculator.compute(cuts.at(output.cut), {}, 1);
         EXPECT_EQ(output.report.book.tail.valueAtRisk99, expected.report.book.tail.valueAtRisk99);
         EXPECT_EQ(output.report.book.exposure.value, expected.report.book.exposure.value);
     }
-    worker->submit(cuts.begin()->second, 2);
+    worker->submit(cuts.begin()->second, {}, 2);
     worker.reset(); // busy, or about to be
 }
 
@@ -738,9 +836,9 @@ TEST_F(RiskServerTest, ThreadedWorkerComputesTheNewestCut)
     constexpr std::int64_t LAST = 50;
     for (cut.seqNo = 1; cut.seqNo < LAST; ++cut.seqNo)
     {
-        worker.submit(cut, 1);
+        worker.submit(cut, {}, 1);
     }
-    worker.submit(cut, 1);
+    worker.submit(cut, {}, 1);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
     std::int64_t newest = 0;
     while (newest < LAST && std::chrono::steady_clock::now() < deadline)
@@ -1022,8 +1120,590 @@ TEST_F(RiskServerTest, ATradeCheckOfAnExpiredOptionIsOfItsIntrinsicValue)
     const auto replies = checkReplies(*cluster);
     EXPECT_EQ(replies.at(1).status, sbe::CheckStatus::OK);
     EXPECT_GT(replies.at(1).after, 0.0);
-    // Far in the money it moves as the underlying does. Both are in double precision; 100 is the size of a price.
-    EXPECT_NEAR(replies.at(1).after, replies.at(2).after, 1e-10 * 100.0);
+    // Far in the money it moves as the underlying does. Trades are priced in single precision, which rounds each of the
+    // 10 prices of about 100 by up to 6e-8 of it.
+    EXPECT_NEAR(replies.at(1).after, replies.at(2).after, 6e-8 * 10 * 100.0);
+}
+
+// Accounts from 100 have only what a test gives them.
+TEST_F(RiskServerTest, ALimitDecidesATradeCheck)
+{
+    auto cluster = readyCluster();
+    cluster->heartbeat();
+    cluster->settle();
+    define(*cluster, 100, {}, {});
+    const auto free = checked(*cluster, 100, 2, 1'000);
+    EXPECT_EQ(free.decision, sbe::CheckDecision::ACCEPTED);
+    EXPECT_TRUE(std::isnan(free.limit));
+
+    define(*cluster, 100, {}, { free.after, {} });
+    EXPECT_EQ(checked(*cluster, 100, 2, 1'000).decision, sbe::CheckDecision::ACCEPTED);
+    const auto over = checked(*cluster, 100, 2, 1'001);
+    EXPECT_EQ(over.status, sbe::CheckStatus::OK);
+    EXPECT_EQ(over.decision, sbe::CheckDecision::VALUE_AT_RISK_LIMIT);
+    EXPECT_EQ(over.decider, (RiskSubject{ false, 100 }));
+    EXPECT_EQ(over.risk, over.after);
+    EXPECT_EQ(over.limit, free.after);
+
+    define(*cluster, 100, {}, { {}, free.shortfallAfter });
+    EXPECT_EQ(checked(*cluster, 100, 2, 1'001).decision, sbe::CheckDecision::EXPECTED_SHORTFALL_LIMIT);
+
+    // Over its limit, whatever the check said, it may only trade back.
+    fill(*cluster, 100, 2, 2'000);
+    EXPECT_EQ(checked(*cluster, 100, 2, 1).decision, sbe::CheckDecision::EXPECTED_SHORTFALL_LIMIT);
+    EXPECT_EQ(checked(*cluster, 100, 2, -500).decision, sbe::CheckDecision::ACCEPTED);
+    EXPECT_EQ(cluster->completedRuns().size(), 1u);
+    EXPECT_EQ(cluster->leader().skipped(), 0u);
+    cluster->expectEqualStates();
+}
+
+TEST_F(RiskServerTest, ALimitAboveCountsEverythingBelow)
+{
+    auto cluster = readyCluster();
+    define(*cluster, 100, {}, {});
+    define(*cluster, 101, 100, {});
+    define(*cluster, 102, 101, {});
+    define(*cluster, 103, 100, {});
+    fill(*cluster, 102, 2, 1'000);
+    fill(*cluster, 103, 12, 40);
+    cluster->heartbeat();
+    cluster->settle();
+    define(*cluster, 100, {}, { 0.0, {} });
+    const std::vector<std::uint32_t> group{ 100, 101, 102, 103 };
+    const auto expectGroup = [&](const std::uint32_t account, const std::uint32_t instrument,
+                                 const std::int64_t quantity) {
+        const double expected = valueAtRiskOf(cluster->leader().state(), group, instrument, quantity);
+        const auto reply = checked(*cluster, account, instrument, quantity);
+        EXPECT_EQ(reply.decision, sbe::CheckDecision::VALUE_AT_RISK_LIMIT);
+        EXPECT_EQ(reply.decider, (RiskSubject{ false, 100 }));
+        EXPECT_NEAR(reply.risk, expected, 1e-4 * expected);
+    };
+    expectGroup(102, 2, 500);
+    // Fills since the cut: of another account, of one that had none, and of one outside, which does not count.
+    fill(*cluster, 103, 2, 700);
+    expectGroup(102, 2, 500);
+    fill(*cluster, 101, 14, 30);
+    fill(*cluster, 1'001, 2, 100'000);
+    expectGroup(103, 2, 500);
+    expectGroup(100, 2, 10);
+
+    // A hedge of what others hold lowers the risk of all together, though not that of its own account, which has
+    // nothing.
+    const auto hedge = checked(*cluster, 100, 2, -1'000);
+    EXPECT_EQ(hedge.decision, sbe::CheckDecision::ACCEPTED);
+    EXPECT_GT(hedge.after, hedge.before);
+
+    // 103 leaves, and with it what it holds.
+    define(*cluster, 103, {}, {});
+    EXPECT_EQ(checked(*cluster, 103, 2, 500).decision, sbe::CheckDecision::ACCEPTED);
+    const double without = valueAtRiskOf(cluster->leader().state(), { 100, 101, 102 }, 2, 500);
+    EXPECT_NEAR(checked(*cluster, 102, 2, 500).risk, without, 1e-4 * without);
+    EXPECT_EQ(cluster->completedRuns().size(), 1u);
+}
+
+TEST_F(RiskServerTest, TheBookHasALimitToo)
+{
+    auto cluster = readyCluster();
+    define(*cluster, 100, {}, {});
+    cluster->heartbeat();
+    cluster->settle();
+    define(*cluster, 0, {}, { 0.0, {} }, sbe::Scope::BOOK);
+    const std::vector<std::uint32_t> all{ 100, 200, 1'001, 1'002, 1'003, 1'004 };
+    // One of the two directions adds to the risk of the book.
+    const auto bought = checked(*cluster, 100, 2, 100'000);
+    const auto sold = checked(*cluster, 100, 2, -100'000);
+    const std::int64_t quantity = bought.decision == sbe::CheckDecision::ACCEPTED ? -100'000 : 100'000;
+    EXPECT_EQ((quantity > 0 ? bought : sold).decider, (RiskSubject{ true, 0 }));
+    // An account that is not defined counts in the book as well.
+    fill(*cluster, 200, 2, quantity);
+    const double expected = valueAtRiskOf(cluster->leader().state(), all, 2, quantity);
+    const auto reply = checked(*cluster, 100, 2, quantity);
+    EXPECT_EQ(reply.decision, sbe::CheckDecision::VALUE_AT_RISK_LIMIT);
+    EXPECT_NEAR(reply.risk, expected, 1e-4 * expected);
+}
+
+TEST_F(RiskServerTest, ALimitAboveSurvivesInstrumentsThatChange)
+{
+    auto cluster = readyCluster();
+    define(*cluster, 100, {}, { 0.0, {} });
+    define(*cluster, 101, 100, {});
+    define(*cluster, 102, 100, {});
+    const auto list = [&](const double multiplier) {
+        cluster->sequence({ 0, FEED, -1, encoded<sbe::InstrumentDefinition>([&](sbe::InstrumentDefinition& message) {
+                                message.instrumentId(90)
+                                    .underlyingId(1)
+                                    .strike(0.0)
+                                    .multiplier(multiplier)
+                                    .expiryNs(0)
+                                    .kind(sbe::InstrumentKind::UNDERLYING);
+                            }) });
+    };
+    list(2.0);
+    fill(*cluster, 102, 90, 10);
+    cluster->heartbeat();
+    cluster->settle();
+    const auto before = checked(*cluster, 101, 1, 1);
+    // The group's figures are of the old size until a new cut has the new one.
+    list(400.0);
+    const auto after = checked(*cluster, 101, 1, 1);
+    EXPECT_GT(after.cut, before.cut);
+    EXPECT_GT(after.risk, 100 * before.risk);
+}
+
+TEST_F(RiskServerTest, AnAccountThatIsNotDefinedMayNotTrade)
+{
+    auto cluster = readyCluster();
+    cluster->heartbeat();
+    cluster->settle();
+    const auto reply = checked(*cluster, 5'000, 2, 10);
+    EXPECT_EQ(reply.status, sbe::CheckStatus::OK);
+    EXPECT_GT(reply.after, 0.0);
+    EXPECT_EQ(reply.decision, sbe::CheckDecision::UNKNOWN_ACCOUNT);
+    EXPECT_EQ(checked(*cluster, 5'000, 1'000, 10).decision, sbe::CheckDecision::UNKNOWN_ACCOUNT);
+    EXPECT_EQ(checked(*cluster, 1'001, 1'000, 10).decision, sbe::CheckDecision::NO_FIGURES);
+}
+
+TEST_F(RiskServerTest, ABlockNeedsNoFigures)
+{
+    FakeCluster cluster({ fastCpu, reference });
+    setStatus(cluster, { true, 0 }, sbe::AccountStatus::BLOCKED);
+    const auto reply = checked(cluster, 1, 1, 1); // nothing is defined, nor is there a time
+    EXPECT_EQ(reply.status, sbe::CheckStatus::NO_RESULT);
+    EXPECT_EQ(reply.decision, sbe::CheckDecision::ACCOUNT_BLOCKED);
+    EXPECT_EQ(reply.decider, (RiskSubject{ true, 0 }));
+    cluster.expectEqualStates();
+}
+
+TEST_F(RiskServerTest, AStatusHoldsUntilTheNext)
+{
+    auto cluster = readyCluster();
+    define(*cluster, 100, {}, {});
+    define(*cluster, 101, 100, {});
+    fill(*cluster, 101, 2, 50);
+    cluster->heartbeat();
+    cluster->settle();
+    setStatus(*cluster, { false, 100 }, sbe::AccountStatus::CLOSING_ONLY);
+    EXPECT_EQ(checked(*cluster, 101, 2, -50).decision, sbe::CheckDecision::ACCEPTED);
+    EXPECT_EQ(checked(*cluster, 101, 2, -51).decision, sbe::CheckDecision::ACCOUNT_CLOSING_ONLY);
+    fill(*cluster, 101, 2, -50);
+    EXPECT_EQ(checked(*cluster, 101, 2, -50).decision, sbe::CheckDecision::ACCOUNT_CLOSING_ONLY) << "closed by now";
+
+    setStatus(*cluster, { false, 100 }, sbe::AccountStatus::BLOCKED);
+    define(*cluster, 100, {}, { 1e12, {} });
+    EXPECT_EQ(checked(*cluster, 101, 2, 1).decider, (RiskSubject{ false, 100 }));
+    // Whoever leads next knows of it.
+    cluster->failOver();
+    EXPECT_EQ(checked(*cluster, 101, 2, 1).decision, sbe::CheckDecision::ACCOUNT_BLOCKED);
+    setStatus(*cluster, { false, 100 }, sbe::AccountStatus::ACTIVE);
+    EXPECT_EQ(checked(*cluster, 101, 2, 1).decision, sbe::CheckDecision::ACCEPTED);
+    cluster->expectEqualStates();
+}
+
+// The log may have replies from before they had a decision. They answer their checks all the same.
+TEST_F(RiskServerTest, ReadsRepliesOfTheVersionBefore)
+{
+    constexpr std::size_t OLD_LENGTH = 121;
+    auto cluster = readyCluster();
+    check(*cluster, 1, 1'001, 2, 10);
+    const auto checkSeqNo = cluster->leader().state().openChecks().begin()->first;
+    const auto reply = [&](const std::uint16_t version, const std::size_t blockLength) {
+        auto bytes = encoded<sbe::TradeCheckReply>(
+            [&](sbe::TradeCheckReply& message) { message.checkSeqNo(checkSeqNo).status(sbe::CheckStatus::OK); });
+        sbe::MessageHeader(bytes.data(), bytes.size())
+            .version(version)
+            .blockLength(static_cast<std::uint16_t>(blockLength));
+        bytes.resize(sbe::MessageHeader::encodedLength() + blockLength);
+        return bytes;
+    };
+    cluster->sequence({ 0, FEED, 9, reply(2, OLD_LENGTH - 1) });
+    cluster->sequence({ 0, FEED, 9, reply(3, OLD_LENGTH) });
+    EXPECT_EQ(cluster->leader().skipped(), 2u) << "too short for their versions";
+    EXPECT_EQ(cluster->leader().state().openChecks().size(), 1u);
+
+    const auto old = reply(2, OLD_LENGTH);
+    EXPECT_EQ(Decoder(old).decode<sbe::TradeCheckReply>().decision(), sbe::CheckDecision::NULL_VALUE);
+    cluster->sequence({ 0, FEED, 9, old });
+    EXPECT_EQ(cluster->leader().skipped(), 2u);
+    EXPECT_TRUE(cluster->leader().state().openChecks().empty());
+}
+
+TEST_F(RiskServerTest, SkipsMalformedAccounts)
+{
+    auto cluster = readyCluster();
+    const auto before = cluster->leader().state().serialize();
+    define(*cluster, 100, 99, {}); // no such parent
+    define(*cluster, 100, {}, { -1.0, {} });
+    define(*cluster, 0, {}, { -1.0, {} }, sbe::Scope::BOOK);
+    define(*cluster, 100, {}, {}, sbe::Scope::NULL_VALUE);
+    setStatus(*cluster, { false, 100 }, sbe::AccountStatus::NULL_VALUE);
+    std::uint64_t sent = 5;
+    const auto cutShort = [&](const std::vector<char>& whole) {
+        for (std::size_t length = 1; length < whole.size(); ++length)
+        {
+            cluster->sequence({ 0, FEED, -1, { whole.begin(), whole.begin() + static_cast<std::ptrdiff_t>(length) } });
+            ++sent;
+        }
+    };
+    cutShort(encoded<sbe::AccountDefinition>([](sbe::AccountDefinition& message) {
+        message.accountId(100).parentId(1'000).valueAtRisk99Limit(1.0).expectedShortfall975Limit(1.0).scope(
+            sbe::Scope::ACCOUNT);
+    }));
+    cutShort(encoded<sbe::AccountStatusChange>([](sbe::AccountStatusChange& message) {
+        message.accountId(100).scope(sbe::Scope::ACCOUNT).status(sbe::AccountStatus::BLOCKED);
+    }));
+    EXPECT_EQ(cluster->leader().skipped(), sent);
+    EXPECT_TRUE(cluster->leader().state().serialize() == before);
+}
+
+// Both are on the log before the leader looks at the first, and each fits on its own.
+TEST_F(RiskServerTest, TwoOrdersAtOnceDoNotFindTheSameRoom)
+{
+    for (std::size_t sequenced = 0; sequenced <= 2; ++sequenced)
+    {
+        for (const bool isFailover : { false, true })
+        {
+            SCOPED_TRACE(sequenced * 2 + (isFailover ? 1 : 0));
+            auto cluster = readyCluster();
+            define(*cluster, 100, {}, {});
+            cluster->heartbeat();
+            cluster->settle();
+            define(*cluster, 100, {}, { 1.5 * checked(*cluster, 100, 2, 1'000).after, {} });
+            check(*cluster, 11, 100, 2, 1'000, 501);
+            check(*cluster, 12, 100, 2, 1'000, 502);
+            cluster->leader().doWork();
+            cluster->leader().doWork();
+            ASSERT_EQ(cluster->inFlight.size(), 2u) << "the second does not wait for the first reply";
+            cluster->sequenceInFlight(sequenced);
+            if (isFailover)
+            {
+                cluster->failOver();
+            }
+            cluster->settle();
+            const auto replies = checkReplies(*cluster);
+            EXPECT_EQ(replies.at(11).decision, sbe::CheckDecision::ACCEPTED);
+            EXPECT_EQ(replies.at(12).decision, sbe::CheckDecision::VALUE_AT_RISK_LIMIT);
+            EXPECT_EQ(cluster->leader().state().orders().orders().size(), 1u);
+            EXPECT_TRUE(cluster->leader().state().orders().contains(501));
+            cluster->expectEqualStates();
+        }
+    }
+}
+
+TEST_F(RiskServerTest, AQuestionTakesNoRoom)
+{
+    auto cluster = readyCluster();
+    define(*cluster, 100, {}, {});
+    cluster->heartbeat();
+    cluster->settle();
+    const auto first = checked(*cluster, 100, 2, 1'000);
+    define(*cluster, 100, {}, { first.after, {} });
+    for (int i = 0; i < 3; ++i)
+    {
+        EXPECT_EQ(checked(*cluster, 100, 2, 1'000).decision, sbe::CheckDecision::ACCEPTED);
+    }
+    EXPECT_EQ(ordered(*cluster, 501, 100, 2, 1'000).decision, sbe::CheckDecision::ACCEPTED);
+    const auto after = checked(*cluster, 100, 2, 1);
+    EXPECT_EQ(after.decision, sbe::CheckDecision::VALUE_AT_RISK_LIMIT) << "but it counts the orders";
+    EXPECT_EQ(after.before, 0.0) << "the account's figures are of what it holds";
+}
+
+TEST_F(RiskServerTest, FillsAndClosesGiveRoomBack)
+{
+    auto cluster = readyCluster();
+    define(*cluster, 100, {}, {});
+    cluster->heartbeat();
+    cluster->settle();
+    const double limit = checked(*cluster, 100, 2, 1'000).after;
+    define(*cluster, 100, {}, { limit * (1 + 1e-9), {} }); // reached in more than one way
+    using Decision = sbe::CheckDecision;
+    EXPECT_EQ(ordered(*cluster, 501, 100, 2, 600).decision, Decision::ACCEPTED);
+    EXPECT_EQ(ordered(*cluster, 502, 100, 2, 401).decision, Decision::VALUE_AT_RISK_LIMIT);
+    EXPECT_EQ(ordered(*cluster, 502, 100, 2, 400).decision, Decision::ACCEPTED);
+    EXPECT_EQ(ordered(*cluster, 502, 100, 2, 1).decision, Decision::DUPLICATE_ORDER);
+    // A fill moves its part from the order to the position, which together stay the same.
+    fill(*cluster, 100, 2, 200, 501);
+    EXPECT_EQ(checked(*cluster, 100, 2, 1).decision, Decision::VALUE_AT_RISK_LIMIT);
+    EXPECT_EQ(checked(*cluster, 100, 2, 0).decision, Decision::ACCEPTED);
+    // The rest of the first is canceled.
+    close(*cluster, 501);
+    EXPECT_EQ(checked(*cluster, 100, 2, 400).decision, Decision::ACCEPTED);
+    EXPECT_EQ(checked(*cluster, 100, 2, 401).decision, Decision::VALUE_AT_RISK_LIMIT);
+    fill(*cluster, 100, 2, 400, 502);
+    EXPECT_TRUE(cluster->leader().state().orders().orders().empty());
+    EXPECT_EQ(checked(*cluster, 100, 2, 401).decision, Decision::VALUE_AT_RISK_LIMIT);
+    cluster->expectEqualStates();
+}
+
+TEST_F(RiskServerTest, AnOrderThatHedgesGivesNoRoom)
+{
+    auto cluster = readyCluster();
+    define(*cluster, 1, {}, {});
+    define(*cluster, 100, 1, {});
+    define(*cluster, 101, 1, {});
+    cluster->heartbeat();
+    cluster->settle();
+    // Neither account holds anything, so all there is are orders, and the parent has those of both.
+    const auto one = checked(*cluster, 100, 2, 1'000);
+    const auto other = checked(*cluster, 101, 2, -1'000);
+    define(*cluster, 1, {}, { std::max(one.after, other.after), {} });
+    EXPECT_EQ(ordered(*cluster, 501, 100, 2, 1'000).decision, sbe::CheckDecision::ACCEPTED);
+    const auto more = checked(*cluster, 101, 2, 1'000);
+    EXPECT_EQ(more.decision, sbe::CheckDecision::VALUE_AT_RISK_LIMIT);
+    EXPECT_EQ(more.decider, (RiskSubject{ false, 1 }));
+    EXPECT_NEAR(more.risk, 2 * one.after, 1e-9 * one.after);
+    // The sale fits, because it hedges the order if that is filled and stands alone if it is not. After it there is no
+    // more room to buy: the sale may never be filled.
+    EXPECT_EQ(ordered(*cluster, 502, 101, 2, -900).decision, sbe::CheckDecision::ACCEPTED);
+    EXPECT_EQ(checked(*cluster, 100, 2, 500).decision, sbe::CheckDecision::VALUE_AT_RISK_LIMIT);
+}
+
+// The promise of it all: whichever of the accepted orders are filled, the limit holds.
+TEST_F(RiskServerTest, EveryCombinationOfFillsKeepsTheLimits)
+{
+    auto cluster = readyCluster();
+    define(*cluster, 1, {}, {});
+    define(*cluster, 100, 1, {});
+    define(*cluster, 101, 1, {});
+    fill(*cluster, 100, 1, 300);
+    fill(*cluster, 101, 12, -5);
+    cluster->heartbeat();
+    cluster->settle();
+    const auto& state = cluster->leader().state();
+    const std::vector<std::uint32_t> group{ 1, 100, 101 };
+    const auto start = tailOf(state, group, {});
+    const RiskLimits limits{ 1.3 * start.valueAtRisk99, 1.3 * start.expectedShortfall975 };
+    define(*cluster, 1, {}, limits);
+
+    std::vector<std::pair<std::uint32_t, std::int64_t>> accepted;
+    std::size_t rejected = 0;
+    std::uint64_t random = 12'345;
+    const auto next = [&](const std::uint64_t below) {
+        random = random * 6'364'136'223'846'793'005 + 1'442'695'040'888'963'407;
+        return (random >> 33) % below;
+    };
+    for (std::uint64_t id = 1; id <= 60 && accepted.size() < 8; ++id)
+    {
+        const auto instrument = static_cast<std::uint32_t>(1 + next(20));
+        const std::int64_t size =
+            instrument <= 3 ? 40 + static_cast<std::int64_t>(next(200)) : 1 + static_cast<std::int64_t>(next(4));
+        const std::int64_t quantity = next(2) == 0 ? size : -size;
+        const auto reply = ordered(*cluster, id, 100 + static_cast<std::uint32_t>(next(2)), instrument, quantity);
+        if (reply.decision == sbe::CheckDecision::ACCEPTED)
+        {
+            accepted.emplace_back(instrument, quantity);
+        }
+        else
+        {
+            ++rejected;
+        }
+    }
+    ASSERT_GE(accepted.size(), 5u);
+    EXPECT_GT(rejected, 0u) << "the limit was never felt";
+
+    double largest = 0.0;
+    for (std::size_t subset = 0; subset < std::size_t{ 1 } << accepted.size(); ++subset)
+    {
+        std::vector<std::pair<std::uint32_t, std::int64_t>> filled;
+        std::vector<std::pair<std::uint32_t, std::int64_t>> partly;
+        for (std::size_t i = 0; i < accepted.size(); ++i)
+        {
+            const auto [instrument, quantity] = accepted[i];
+            if ((subset >> i & 1) != 0)
+            {
+                filled.emplace_back(instrument, quantity);
+            }
+            partly.emplace_back(instrument, quantity * static_cast<std::int64_t>(next(5)) / 4);
+        }
+        const auto risk = tailOf(state, group, filled);
+        // The tolerance between backends: what is held was priced in single precision.
+        EXPECT_LE(risk.valueAtRisk99, *limits.valueAtRisk99 * (1 + 1e-4));
+        EXPECT_LE(risk.expectedShortfall975, *limits.expectedShortfall975 * (1 + 1e-4));
+        largest = std::max(largest, risk.expectedShortfall975);
+        // The expected shortfall is convex, so it holds for parts of orders as well.
+        EXPECT_LE(tailOf(state, group, partly).expectedShortfall975, *limits.expectedShortfall975 * (1 + 1e-4));
+    }
+    EXPECT_GT(largest, start.expectedShortfall975);
+}
+
+TEST_F(RiskServerTest, TwoOrdersCannotCloseAPositionTwice)
+{
+    auto cluster = readyCluster();
+    define(*cluster, 100, {}, {});
+    fill(*cluster, 100, 2, 10);
+    cluster->heartbeat();
+    cluster->settle();
+    setStatus(*cluster, { false, 100 }, sbe::AccountStatus::CLOSING_ONLY);
+    check(*cluster, 1, 100, 2, -10, 501);
+    check(*cluster, 2, 100, 2, -10, 502);
+    cluster->settle();
+    const auto replies = checkReplies(*cluster);
+    EXPECT_EQ(replies.at(1).decision, sbe::CheckDecision::ACCEPTED);
+    EXPECT_EQ(replies.at(2).decision, sbe::CheckDecision::ACCOUNT_CLOSING_ONLY);
+}
+
+TEST_F(RiskServerTest, AnOrderClosedBeforeItsReplyTakesNoRoom)
+{
+    auto cluster = readyCluster();
+    define(*cluster, 100, {}, {});
+    cluster->heartbeat();
+    cluster->settle();
+    define(*cluster, 100, {}, { checked(*cluster, 100, 2, 1'000).after, {} });
+    check(*cluster, 11, 100, 2, 1'000, 501);
+    cluster->leader().doWork();
+    ASSERT_EQ(cluster->inFlight.size(), 1u);
+    close(*cluster, 501);
+    check(*cluster, 12, 100, 2, 1'000, 502);
+    cluster->leader().doWork();
+    cluster->settle();
+    EXPECT_EQ(checkReplies(*cluster).at(12).decision, sbe::CheckDecision::ACCEPTED);
+    EXPECT_FALSE(cluster->leader().state().orders().contains(501));
+    EXPECT_TRUE(cluster->leader().state().orders().contains(502));
+    cluster->expectEqualStates();
+}
+
+// Or the check would wait for figures that never come, and every check after it.
+TEST_F(RiskServerTest, AnOrderWithoutAShockLeavesChecksWithoutFigures)
+{
+    auto cluster = readyCluster();
+    define(*cluster, 100, {}, { 1e12, {} });
+    cluster->sequence({ 0, FEED, -1, encoded<sbe::ScenarioSet>([](sbe::ScenarioSet& message) {
+                            message.setId(3).seed(1).scenarioCount(100).runIntervalMs(1'000).correlationCount(0);
+                            auto& shocks = message.shocksCount(4);
+                            for (std::uint32_t id = 1; id <= 4; ++id)
+                            {
+                                shocks.next().underlyingId(id).spot(0.02).volatility(0.05);
+                            }
+                        }) });
+    setSpot(*cluster, 4, 50.0);
+    cluster->sequence({ 0, FEED, -1, encoded<sbe::InstrumentDefinition>([](sbe::InstrumentDefinition& message) {
+                            message.instrumentId(93).underlyingId(4).strike(0.0).multiplier(1.0).expiryNs(0).kind(
+                                sbe::InstrumentKind::UNDERLYING);
+                        }) });
+    cluster->heartbeat();
+    cluster->settle();
+    ASSERT_EQ(ordered(*cluster, 501, 100, 93, 10).decision, sbe::CheckDecision::ACCEPTED);
+    sendScenarios(*cluster, 0.1); // only 1 to 3
+    cluster->heartbeat();
+    EXPECT_EQ(checked(*cluster, 100, 2, 10).decision, sbe::CheckDecision::NO_FIGURES);
+    EXPECT_EQ(cluster->completedRuns().size(), 2u) << "a run does without orders";
+    close(*cluster, 501);
+    EXPECT_EQ(checked(*cluster, 100, 2, 10).decision, sbe::CheckDecision::ACCEPTED);
+}
+
+// From before they had an orderId.
+TEST_F(RiskServerTest, ReadsFillsAndChecksOfTheVersionBefore)
+{
+    auto cluster = readyCluster();
+    const auto old = [](std::vector<char> bytes, const std::size_t blockLength) {
+        sbe::MessageHeader(bytes.data(), bytes.size()).version(2).blockLength(static_cast<std::uint16_t>(blockLength));
+        bytes.resize(sbe::MessageHeader::encodedLength() + blockLength);
+        return bytes;
+    };
+    const auto filled = encoded<sbe::Fill>(
+        [](sbe::Fill& message) { message.fillId(1).quantity(25).price(1.0).accountId(700).instrumentId(2); });
+    const auto asked = encoded<sbe::TradeCheck>(
+        [](sbe::TradeCheck& message) { message.correlationId(1).quantity(5).accountId(700).instrumentId(2); });
+    cluster->sequence({ 0, FEED, -1, old(filled, 31) });
+    cluster->sequence({ 0, FEED, 9, old(asked, 23) });
+    EXPECT_EQ(cluster->leader().skipped(), 2u);
+    cluster->sequence({ 0, FEED, -1, old(filled, 32) });
+    cluster->sequence({ 0, FEED, 9, old(asked, 24) });
+    EXPECT_EQ(cluster->leader().skipped(), 2u);
+    const auto& state = cluster->leader().state();
+    EXPECT_EQ(state.inputs().positions.at({ 700, 2 }), 25);
+    ASSERT_EQ(state.openChecks().size(), 1u);
+    EXPECT_FALSE(state.openChecks().begin()->second.orderId);
+}
+
+// The worker prepares a checker from the cut and the accounts it was given. What came after those must count as well,
+// whoever leads by then.
+TEST_F(RiskServerTest, WhatChangesWhileTheWorkerComputesCounts)
+{
+    enum class Change
+    {
+        Fill,
+        FirstFill,
+        Account,
+        Instrument
+    };
+    enum class Then
+    {
+        Goes,
+        FailsOver,
+        FailsOverToARestoredOne
+    };
+    for (const auto change : { Change::Fill, Change::FirstFill, Change::Account, Change::Instrument })
+    {
+        for (const auto then : { Then::Goes, Then::FailsOver, Then::FailsOverToARestoredOne })
+        {
+            SCOPED_TRACE("change " + std::to_string(static_cast<int>(change)) + ", then " +
+                         std::to_string(static_cast<int>(then)));
+            auto cluster = readyCluster();
+            define(*cluster, 1, {}, { 0.0, {} }); // broken by every trade, so that the reply gives the figure
+            define(*cluster, 100, 1, {});
+            define(*cluster, 101, 1, {});
+            define(*cluster, 102, {}, {});
+            define(*cluster, 103, 1, {});
+            fill(*cluster, 100, 2, 100);
+            fill(*cluster, 101, 2, 200);
+            fill(*cluster, 102, 2, 300);
+            cluster->heartbeat();
+            ASSERT_NE(cluster->leader().state().pendingCut(), nullptr);
+            cluster->leader().doWork(); // gives the cut to the worker
+
+            std::vector<std::uint32_t> group{ 1, 100, 101, 103 };
+            switch (change)
+            {
+                case Change::Fill:
+                    fill(*cluster, 101, 2, 400);
+                    break;
+                case Change::FirstFill:
+                    fill(*cluster, 103, 2, 400);
+                    break;
+                case Change::Account:
+                    define(*cluster, 102, 1, {});
+                    group.push_back(102);
+                    break;
+                case Change::Instrument: {
+                    const auto listed = cluster->leader().state().inputs().instruments.at(2);
+                    ASSERT_EQ(listed.type, InstrumentType::Underlying);
+                    cluster->sequence(
+                        { 0, FEED, -1, encoded<sbe::InstrumentDefinition>([&](sbe::InstrumentDefinition& message) {
+                              message.instrumentId(2)
+                                  .underlyingId(listed.underlyingId)
+                                  .strike(0.0)
+                                  .multiplier(3.0 * listed.multiplier)
+                                  .expiryNs(0)
+                                  .kind(sbe::InstrumentKind::UNDERLYING);
+                          }) });
+                    break;
+                }
+            }
+            if (then == Then::FailsOverToARestoredOne)
+            {
+                std::vector<std::uint8_t> buffer(1 << 20);
+                std::int32_t index = 0;
+                while (const auto length = cluster->leader().onSnapshot(buffer, index))
+                {
+                    cluster->replicas[1]->server.onRestore(std::span(buffer).first(static_cast<std::size_t>(length)),
+                                                           index++);
+                }
+            }
+            if (then != Then::Goes)
+            {
+                cluster->failOver();
+            }
+            // Of an account and an instrument that did not change, or the check itself would notice.
+            check(*cluster, 1, change == Change::Instrument ? 103 : 100, 1, 10);
+            cluster->settle();
+            const auto reply = checkReplies(*cluster).at(1);
+            EXPECT_EQ(reply.decision, sbe::CheckDecision::VALUE_AT_RISK_LIMIT);
+            EXPECT_EQ(reply.decider, (RiskSubject{ false, 1 }));
+            const double expected = valueAtRiskOf(cluster->leader().state(), group, 1, 10);
+            EXPECT_NEAR(reply.risk, expected, 1e-4 * expected);
+            cluster->expectEqualStates();
+        }
+    }
 }
 
 } // namespace

@@ -13,6 +13,7 @@ namespace {
 
 constexpr std::size_t MAX_UNDERLYINGS = 400;
 constexpr std::size_t CORRELATIONS_PER_MESSAGE = 1'000;
+constexpr std::uint32_t PARENT_ACCOUNT_ID = 1'000;
 constexpr std::uint64_t MESSAGES_PER_FILL = 10; // once the portfolio is there
 
 sbe::InstrumentKind::Value kindOf(const InstrumentType type)
@@ -52,7 +53,7 @@ SyntheticFeed::SyntheticFeed(const SyntheticSize& size, const std::uint64_t seed
 std::uint64_t SyntheticFeed::setupCount() const
 {
     return m_inputs.portfolio.instruments.size() + 1 + m_correlationParts + m_inputs.market.size() +
-           m_inputs.portfolio.positions.size();
+           m_inputs.portfolio.accountCount + 1 + m_inputs.portfolio.positions.size();
 }
 
 std::vector<char> SyntheticFeed::message(const std::uint64_t index, const std::int64_t baseTimeNs) const
@@ -87,6 +88,11 @@ std::vector<char> SyntheticFeed::message(const std::uint64_t index, const std::i
         return marketData(static_cast<std::uint32_t>(i), 1.0);
     }
     i -= m_inputs.market.size();
+    if (i <= accountCount)
+    {
+        return accountDefinition(static_cast<std::uint32_t>(i));
+    }
+    i -= accountCount + 1;
     if (i < positions.size())
     {
         return fill(index, positions[i].account, positions[i].instrument, positions[i].quantity);
@@ -111,6 +117,7 @@ std::vector<char> SyntheticFeed::tradeCheck(const std::uint64_t index, const std
     const auto& portfolio = m_inputs.portfolio;
     return encoded<sbe::TradeCheck>([&](sbe::TradeCheck& message) {
         message.correlationId(correlationId)
+            .orderId(correlationId)
             .quantity(index % 2 == 0 ? 10 : -10)
             .accountId(accountId(static_cast<std::uint32_t>(index % std::max(portfolio.accountCount, 1u))))
             .instrumentId(static_cast<std::uint32_t>(index % portfolio.instruments.size() + 1));
@@ -151,6 +158,20 @@ std::vector<char> SyntheticFeed::correlations(const std::size_t part) const
     });
 }
 
+// The account above all others, then those. A limit of 0 lets an account trade only what does not add to its risk, so
+// there is something to see of a limit whatever the size of the portfolio.
+std::vector<char> SyntheticFeed::accountDefinition(const std::uint32_t index) const
+{
+    using Message = sbe::AccountDefinition;
+    return encoded<Message>([&](Message& message) {
+        message.accountId(index == 0 ? PARENT_ACCOUNT_ID : accountId(index - 1))
+            .parentId(index == 0 ? Message::parentIdNullValue() : PARENT_ACCOUNT_ID)
+            .valueAtRisk99Limit(index % 2 == 0 ? Message::valueAtRisk99LimitNullValue() : 0.0)
+            .expectedShortfall975Limit(Message::expectedShortfall975LimitNullValue())
+            .scope(sbe::Scope::ACCOUNT);
+    });
+}
+
 std::vector<char> SyntheticFeed::marketData(const std::uint32_t underlying, const double spotFactor) const
 {
     const auto& market = m_inputs.market[underlying];
@@ -173,7 +194,8 @@ std::vector<char> SyntheticFeed::fill(const std::uint64_t index, const std::uint
             // Risk does not depend on it. The spot stands in for an option's price, which nobody has computed.
             .price(m_inputs.market[traded.underlying].spot)
             .accountId(accountId(account))
-            .instrumentId(instrument + 1);
+            .instrumentId(instrument + 1)
+            .orderId(sbe::Fill::orderIdNullValue());
     });
 }
 

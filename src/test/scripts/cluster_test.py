@@ -7,6 +7,7 @@ leader's node is killed at once (kill -9), the others go on, and the node comes 
 - no process was fenced, though snapshot rounds compared the replicas all along;
 - no cut has more than one completed run on the log;
 - no query or trade check got two replies, and none was left without one;
+- orders were opened, and closed again whichever instance of the feed was lost;
 - the servers that came back restored a snapshot;
 - every replica had the same state, digest for digest, whenever it adopted a run.
 
@@ -34,6 +35,8 @@ LIVENESS_SECONDS = 11
 FEEDS = {0: "RISK-FEED-A", 1: "RISK-FEED-B"}
 JAVA = ["java"] + [f"--add-opens=java.base/{package}=ALL-UNNAMED" for package in (
     "sun.nio.ch", "java.lang", "java.lang.reflect", "jdk.internal.misc", "java.util.zip")]
+# The feed keeps three, and some are on their way.
+MAX_OPEN_ORDERS = 6
 RUN = re.compile(r"^run cut=(\d+) completed=(\d+) backend=(\S+) .* open=\d+ state=(\w+)$", re.M)
 FEED_RUN = re.compile(r"^run cut=(\d+) results=(\d+)", re.M)
 
@@ -194,6 +197,12 @@ def verify(cluster):
     checks = sum(log.read_text().count("check cut=") for _, name, log in cluster.logs if name == "feed")
     if checks == 0:
         raise Failure("no trade check had a result")
+    orders = [[int(count) for count in re.findall(r" orders=(\d+) ", log.read_text())]
+              for _, name, log in cluster.logs if name == "server"]
+    if max(map(max, filter(None, orders)), default=0) == 0:
+        raise Failure("no order was opened")
+    if any(counts and counts[-1] > MAX_OPEN_ORDERS for counts in orders):
+        raise Failure(f"orders were left open: {[counts[-1] for counts in orders if counts]}")
     restored = sum("# restoring a snapshot" in log.read_text() for _, name, log in cluster.logs if name == "server")
     if restored == 0:
         raise Failure("no server restored a snapshot")

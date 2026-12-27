@@ -185,9 +185,10 @@ class Replica final
         {
             digest = (digest ^ byte) * 0x100000001b3;
         }
-        std::printf("run cut=%lld completed=%lld backend=%s VaR=%.2f ES=%.2f open=%zu state=%016llx\n",
+        std::printf("run cut=%lld completed=%lld backend=%s VaR=%.2f ES=%.2f orders=%zu open=%zu state=%016llx\n",
                     static_cast<long long>(run->cut), static_cast<long long>(clusterSeqNo), run->backend.c_str(),
                     run->book->tail.valueAtRisk99, run->book->tail.expectedShortfall975,
+                    m_server.state().orders().orders().size(),
                     m_server.state().openQueries().size() + m_server.state().openChecks().size(),
                     static_cast<unsigned long long>(digest));
     }

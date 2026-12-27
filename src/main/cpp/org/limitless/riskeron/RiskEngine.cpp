@@ -1,6 +1,7 @@
 #include "org/limitless/riskeron/RiskEngine.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <functional>
 #include <limits>
 #include <numeric>
@@ -26,6 +27,43 @@ std::size_t shortfallCountOf(const std::size_t outcomes)
     return (outcomes + 39) / 40;
 }
 
+// Leaves out most outcomes that are not among the `count` smallest, which costs less than ranking them all. Empty if it
+// cannot tell, and then all of them have to be ranked.
+std::vector<double> smallOutcomes(const std::span<const double> pnl, const std::size_t count)
+{
+    constexpr std::size_t STRIDE = 16;
+    constexpr std::size_t WORTHWHILE = 2'000;
+    if (pnl.size() < WORTHWHILE)
+    {
+        return {};
+    }
+    // A bound that somewhat more than `count` outcomes should be below, from a sample.
+    std::vector<double> sample;
+    sample.reserve(pnl.size() / STRIDE + 1);
+    for (std::size_t i = 0; i < pnl.size(); i += STRIDE)
+    {
+        sample.push_back(pnl[i]);
+    }
+    const auto rank = static_cast<std::ptrdiff_t>(count * 3 / 2 / STRIDE + 4);
+    std::nth_element(sample.begin(), sample.begin() + rank, sample.end());
+    const double bound = sample[static_cast<std::size_t>(rank)];
+
+    std::vector<double> small(pnl.size());
+    std::size_t found = 0;
+    for (const double outcome : pnl)
+    {
+        small[found] = outcome;
+        found += static_cast<std::size_t>(!(outcome > bound)); // keeps what is not a number
+    }
+    small.resize(found);
+    // With `count` outcomes up to the bound, none above it can be among the smallest.
+    if (found < count || std::ranges::any_of(small, [](const double outcome) { return std::isnan(outcome); }))
+    {
+        return {};
+    }
+    return small;
+}
+
 } // namespace
 
 TailRisk tailRisk(const std::span<const double> pnl)
@@ -36,7 +74,9 @@ TailRisk tailRisk(const std::span<const double> pnl)
 
     // The smallest outcomes first, up to the larger of the two ranks. Sorted, so the sum has one order.
     std::vector<double> worst(shortfallCount);
-    std::partial_sort_copy(pnl.begin(), pnl.end(), worst.begin(), worst.end());
+    const auto small = smallOutcomes(pnl, shortfallCount);
+    const auto candidates = small.empty() ? pnl : std::span<const double>(small);
+    std::partial_sort_copy(candidates.begin(), candidates.end(), worst.begin(), worst.end());
     const double sum = std::accumulate(worst.begin(), worst.end(), 0.0);
     return { -worst[varRank - 1], -sum / static_cast<double>(shortfallCount) };
 }

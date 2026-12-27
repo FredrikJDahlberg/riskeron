@@ -62,6 +62,15 @@ class Writer
         }
     }
 
+    void put(const std::optional<double>& value)
+    {
+        put(value.has_value());
+        if (value)
+        {
+            put(*value);
+        }
+    }
+
     void put(const AccountRisk& risk)
     {
         for (const double value : { risk.tail.valueAtRisk99, risk.tail.expectedShortfall975, risk.exposure.value,
@@ -120,6 +129,11 @@ class Reader
     {
         const auto source = take(count(1));
         return { source.begin(), source.end() };
+    }
+
+    std::optional<double> optionalDouble()
+    {
+        return get<bool>() ? std::optional(get<double>()) : std::nullopt;
     }
 
     std::vector<double> doubles()
@@ -276,6 +290,11 @@ RiskInputs readInputs(Reader& in)
         const auto instrument = in.get<std::uint32_t>();
         inputs.positions.emplace_hint(inputs.positions.end(), std::pair(account, instrument), in.get<std::int64_t>());
     }
+    if (!std::ranges::all_of(inputs.positions,
+                             [&](const auto& position) { return inputs.instruments.contains(position.first.second); }))
+    {
+        throw std::runtime_error("bad snapshot: position");
+    }
     if (in.get<bool>())
     {
         inputs.scenarios = std::make_shared<const ScenarioParameters>(readScenarios(in));
@@ -330,6 +349,73 @@ std::optional<RiskRun> readRun(Reader& in)
         run.book = in.risk();
     }
     return run;
+}
+
+void write(Writer& out, const RiskLimits& limits)
+{
+    out.put(limits.valueAtRisk99);
+    out.put(limits.expectedShortfall975);
+}
+
+RiskLimits readLimits(Reader& in)
+{
+    RiskLimits limits;
+    limits.valueAtRisk99 = in.optionalDouble();
+    limits.expectedShortfall975 = in.optionalDouble();
+    return limits;
+}
+
+void write(Writer& out, const Accounts& accounts)
+{
+    out.putCount(accounts.definitions().size());
+    for (const auto& [id, definition] : accounts.definitions())
+    {
+        out.put(id);
+        out.put(definition.parentId.has_value());
+        out.put(definition.parentId.value_or(0));
+        write(out, definition.limits);
+    }
+    write(out, accounts.bookLimits());
+    out.putCount(accounts.statuses().size());
+    for (const auto& [subject, status] : accounts.statuses())
+    {
+        out.put(subject.isBook);
+        out.put(subject.accountId);
+        out.put(static_cast<std::uint8_t>(status));
+    }
+}
+
+Accounts readAccounts(Reader& in)
+{
+    Accounts accounts;
+    std::vector<std::pair<std::uint32_t, AccountDefinition>> definitions;
+    bool isUsable = true;
+    for (std::size_t left = in.count(11); left > 0; --left)
+    {
+        const auto id = in.get<std::uint32_t>();
+        const bool hasParent = in.get<bool>();
+        const auto parentId = in.get<std::uint32_t>();
+        const auto limits = readLimits(in);
+        definitions.push_back({ id, { hasParent ? std::optional(parentId) : std::nullopt, limits } });
+        isUsable = accounts.define(id, { {}, limits }) && isUsable;
+    }
+    // A parent has to be defined before it can be one, and here they are in the order of their ids.
+    for (const auto& [id, definition] : definitions)
+    {
+        isUsable = accounts.define(id, definition) && isUsable;
+    }
+    isUsable = accounts.limitBook(readLimits(in)) && isUsable;
+    for (std::size_t left = in.count(6); left > 0; --left)
+    {
+        const bool isBook = in.get<bool>();
+        const auto id = in.get<std::uint32_t>();
+        accounts.setStatus({ isBook, id }, static_cast<TradingStatus>(in.get<std::uint8_t>()));
+    }
+    if (!isUsable)
+    {
+        throw std::runtime_error("bad snapshot: accounts");
+    }
+    return accounts;
 }
 
 } // namespace
@@ -413,6 +499,13 @@ RiskInputs& RiskState::change(const std::int64_t seqNo)
     return *m_inputs;
 }
 
+void RiskState::install(const std::int64_t seqNo, ScenarioParameters parameters)
+{
+    auto& inputs = change(seqNo);
+    inputs.scenarios = std::make_shared<const ScenarioParameters>(std::move(parameters));
+    m_canBeValued = inputs.canBeValued();
+}
+
 bool RiskState::onInstrument(const std::int64_t seqNo, const std::uint32_t instrumentId,
                              const ListedInstrument& instrument)
 {
@@ -422,7 +515,15 @@ bool RiskState::onInstrument(const std::int64_t seqNo, const std::uint32_t instr
     {
         return false;
     }
-    change(seqNo).instruments.insert_or_assign(instrumentId, instrument);
+    auto& inputs = change(seqNo);
+    const auto [entry, isNew] = inputs.instruments.try_emplace(instrumentId, instrument);
+    // Nobody holds a new one yet.
+    const bool hasMoved = !isNew && entry->second.underlyingId != instrument.underlyingId;
+    entry->second = instrument;
+    if (hasMoved)
+    {
+        m_canBeValued = inputs.canBeValued();
+    }
     return true;
 }
 
@@ -433,12 +534,17 @@ bool RiskState::onMarket(const std::int64_t seqNo, const std::uint32_t underlyin
     {
         return false;
     }
-    change(seqNo).market.insert_or_assign(underlyingId, market);
+    auto& inputs = change(seqNo);
+    const bool isNew = inputs.market.insert_or_assign(underlyingId, market).second;
+    if (isNew && !m_canBeValued)
+    {
+        m_canBeValued = inputs.canBeValued();
+    }
     return true;
 }
 
 bool RiskState::onFill(const std::int64_t seqNo, const std::uint32_t accountId, const std::uint32_t instrumentId,
-                       const std::int64_t quantity)
+                       const std::int64_t quantity, const std::optional<std::uint64_t> orderId)
 {
     if (!m_inputs->instruments.contains(instrumentId))
     {
@@ -451,7 +557,18 @@ bool RiskState::onFill(const std::int64_t seqNo, const std::uint32_t accountId, 
     {
         return false;
     }
-    change(seqNo).positions.insert_or_assign({ accountId, instrumentId }, before + quantity);
+    auto& inputs = change(seqNo);
+    const bool isNew = inputs.positions.insert_or_assign({ accountId, instrumentId }, before + quantity).second;
+    // One more position cannot make up for what others lack.
+    if (isNew && m_canBeValued)
+    {
+        const auto underlyingId = inputs.instruments.at(instrumentId).underlyingId;
+        m_canBeValued = std::ranges::count(inputs.scenarios->underlyingIds, underlyingId) != 0;
+    }
+    if (orderId)
+    {
+        m_orders.fill(*orderId, { accountId, instrumentId, quantity });
+    }
     return true;
 }
 
@@ -474,7 +591,7 @@ bool RiskState::onScenarioSet(const std::int64_t seqNo, ScenarioParameters param
     m_incoming.reset();
     if (correlationCount == 0)
     {
-        change(seqNo).scenarios = std::make_shared<const ScenarioParameters>(std::move(parameters));
+        install(seqNo, std::move(parameters));
     }
     else
     {
@@ -509,14 +626,29 @@ bool RiskState::onCorrelations(const std::int64_t seqNo, const std::uint32_t set
             }
         }
         m_incoming.reset();
-        change(seqNo).scenarios = std::make_shared<const ScenarioParameters>(std::move(parameters));
+        install(seqNo, std::move(parameters));
     }
     return true;
 }
 
+bool RiskState::onAccount(const std::uint32_t accountId, const AccountDefinition& definition)
+{
+    return m_accounts.define(accountId, definition);
+}
+
+bool RiskState::onBookLimits(const RiskLimits& limits)
+{
+    return m_accounts.limitBook(limits);
+}
+
+void RiskState::onStatus(const RiskSubject& subject, const TradingStatus status)
+{
+    m_accounts.setStatus(subject, status);
+}
+
 void RiskState::onTime(const std::int64_t clusterTimeNs)
 {
-    if (m_lastInputSeqNo <= m_cut.seqNo || !m_inputs->isComplete() ||
+    if (m_lastInputSeqNo <= m_cut.seqNo || m_inputs->positions.empty() || !m_canBeValued ||
         clusterTimeNs - m_cut.valuationTimeNs < std::int64_t{ m_inputs->scenarios->runIntervalMs } * 1'000'000)
     {
         return;
@@ -615,9 +747,31 @@ void RiskState::onCheck(const std::int64_t seqNo, const TradeCheck& check)
     m_openChecks.insert_or_assign(seqNo, check);
 }
 
-void RiskState::onCheckReply(const std::int64_t checkSeqNo)
+void RiskState::onCheckReply(const std::int64_t checkSeqNo, const bool accepted)
 {
-    m_openChecks.erase(checkSeqNo);
+    const auto found = m_openChecks.find(checkSeqNo);
+    if (found == m_openChecks.end())
+    {
+        return;
+    }
+    const auto& check = found->second;
+    if (accepted && check.orderId)
+    {
+        m_orders.open(*check.orderId, { check.accountId, check.instrumentId, check.quantity });
+    }
+    m_openChecks.erase(found);
+}
+
+void RiskState::onOrderClosed(const std::uint64_t orderId)
+{
+    m_orders.close(orderId);
+    for (auto& [seqNo, check] : m_openChecks)
+    {
+        if (check.orderId == orderId)
+        {
+            check.orderId.reset();
+        }
+    }
 }
 
 Cut RiskState::cutForChecks(const std::int64_t valuationTimeNs) const
@@ -676,6 +830,17 @@ std::vector<std::uint8_t> RiskState::serialize() const
         out.put(check.accountId);
         out.put(check.instrumentId);
         out.put(check.quantity);
+        out.put(check.orderId.has_value());
+        out.put(check.orderId.value_or(0));
+    }
+    write(out, m_accounts);
+    out.putCount(m_orders.orders().size());
+    for (const auto& [id, order] : m_orders.orders())
+    {
+        out.put(id);
+        out.put(order.accountId);
+        out.put(order.instrumentId);
+        out.put(order.quantity);
     }
     return out.take();
 }
@@ -685,6 +850,7 @@ RiskState RiskState::deserialize(const std::span<const std::uint8_t> bytes)
     Reader in(bytes);
     RiskState state;
     *state.m_inputs = readInputs(in);
+    state.m_canBeValued = state.m_inputs->canBeValued();
     if (in.get<bool>())
     {
         IncomingScenarios incoming;
@@ -729,7 +895,7 @@ RiskState RiskState::deserialize(const std::span<const std::uint8_t> bytes)
         query.risk = in.risk();
         state.m_openQueries.emplace_hint(state.m_openQueries.end(), seqNo, query);
     }
-    for (std::size_t left = in.count(42); left > 0; --left)
+    for (std::size_t left = in.count(51); left > 0; --left)
     {
         const auto seqNo = in.get<std::int64_t>();
         TradeCheck check;
@@ -740,7 +906,23 @@ RiskState RiskState::deserialize(const std::span<const std::uint8_t> bytes)
         in.get(check.accountId);
         in.get(check.instrumentId);
         in.get(check.quantity);
+        const bool isOrder = in.get<bool>();
+        const auto orderId = in.get<std::uint64_t>();
+        check.orderId = isOrder ? std::optional(orderId) : std::nullopt;
         state.m_openChecks.emplace_hint(state.m_openChecks.end(), seqNo, check);
+    }
+    state.m_accounts = readAccounts(in);
+    for (std::size_t left = in.count(24); left > 0; --left)
+    {
+        const auto id = in.get<std::uint64_t>();
+        OpenOrder order;
+        in.get(order.accountId);
+        in.get(order.instrumentId);
+        in.get(order.quantity);
+        if (!state.m_orders.open(id, order))
+        {
+            throw std::runtime_error("bad snapshot: orders");
+        }
     }
     if (!in.atEnd())
     {

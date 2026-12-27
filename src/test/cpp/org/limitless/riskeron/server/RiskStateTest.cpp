@@ -89,6 +89,64 @@ TEST(RiskState, ACutKeepsItsInputs)
     EXPECT_EQ(state.inputs().market.at(5).spot, 200.0);
 }
 
+// The state keeps the answer rather than looking through all positions for every check.
+TEST(RiskState, KnowsWhetherItsInputsCanBeValued)
+{
+    std::uint64_t random = 11;
+    const auto next = [&](const std::uint32_t below) {
+        random = random * 6'364'136'223'846'793'005 + 1'442'695'040'888'963'407;
+        return static_cast<std::uint32_t>((random >> 33) % below);
+    };
+    std::size_t changes = 0;
+    for (int round = 0; round < 200; ++round)
+    {
+        RiskState state;
+        std::uint32_t openSet = 0;
+        for (std::int64_t seqNo = 1; seqNo <= 60; ++seqNo)
+        {
+            const bool before = state.canBeValued();
+            switch (next(8))
+            {
+                case 0:
+                case 1:
+                    state.onInstrument(seqNo, next(6), { InstrumentType::Underlying, next(4), 0.0, 1.0, 0 });
+                    break;
+                case 2:
+                case 3:
+                    state.onMarket(seqNo, next(4), { 100.0, 0.2, 0.0, 0.0 });
+                    break;
+                case 4:
+                    state.onFill(seqNo, next(3), next(6), 1);
+                    break;
+                case 5: {
+                    std::vector<std::uint32_t> ids;
+                    for (std::uint32_t id = 0; id < 4; ++id)
+                    {
+                        if (next(5) != 0)
+                        {
+                            ids.push_back(id);
+                        }
+                    }
+                    const auto factors = static_cast<std::uint32_t>(2 * ids.size());
+                    openSet = next(2) == 0 || ids.empty() ? 0 : factors * (factors - 1) / 2;
+                    state.onScenarioSet(seqNo, scenariosOf(1, ids), openSet);
+                    break;
+                }
+                case 6:
+                    state.onCorrelations(seqNo, 1, 0, std::vector<double>(openSet, 0.0));
+                    break;
+                default:
+                    state.onTime(seqNo * YEAR); // so that the next change copies the inputs
+                    break;
+            }
+            ASSERT_EQ(state.canBeValued(), state.inputs().canBeValued()) << "round " << round << " at " << seqNo;
+            changes += before != state.canBeValued() ? 1 : 0;
+        }
+        EXPECT_EQ(RiskState::deserialize(state.serialize()).canBeValued(), state.canBeValued());
+    }
+    EXPECT_GT(changes, 200u) << "it was hardly tested";
+}
+
 TEST(RiskState, WaitsForEverythingThatIsHeld)
 {
     RiskState state;
@@ -258,10 +316,23 @@ std::vector<RiskState> stages()
 {
     std::vector<RiskState> stages;
     auto state = smallState();
+    // The parent has the higher id, which is not the order in which a snapshot has them.
+    EXPECT_TRUE(state.onAccount(2'000, { {}, { {}, 80.0 } }));
+    EXPECT_TRUE(state.onAccount(1'001, { 2'000, { 70.0, {} } }));
+    EXPECT_TRUE(state.onBookLimits({ 90.0, 95.0 }));
+    state.onStatus({ false, 2'000 }, TradingStatus::ClosingOnly);
+    state.onStatus({ false, 3'000 }, TradingStatus::Blocked);
+    state.onStatus({ true, 0 }, TradingStatus::ClosingOnly);
+    for (const std::uint64_t orderId : { 501, 502 })
+    {
+        state.onCheck(7, { { 21, 4, 1 }, 60, 1'001, 10, 40, orderId });
+        state.onCheckReply(7, true);
+    }
+    state.onCheck(6, { { 21, 4, 1 }, 61, 1'002, 10, -9, 503 });
     state.onTime(YEAR);
     completeRun(state, 7, 1.0);
     state.onQuery(8, { 21, 4, 1 }, 70, { false, 1'001 });
-    state.onCheck(8, { { 21, 4, 1 }, 71, 1'001, 7, -5 });
+    state.onCheck(8, { { 21, 4, 1 }, 71, 1'001, 7, -5, {} });
     EXPECT_TRUE(state.onScenarioSet(9, scenariosOf(2, { 5, 3 }), 6));
     EXPECT_TRUE(state.onCorrelations(10, 2, 0, std::vector{ 0.1, 0.2 }));
     EXPECT_TRUE(state.onMarket(11, 5, { 101.0, 0.2, 0.03, 0.0 }));
@@ -288,13 +359,28 @@ TEST(RiskState, SnapshotRestoresTheWholeState)
         {
             EXPECT_TRUE(one->onCorrelations(20, 2, 2, std::vector{ 0.1, 0.1, 0.1, 0.1 }));
             one->onReply(8);
+            EXPECT_TRUE(one->onFill(21, 1'001, 10, 15, 501));
+            one->onOrderClosed(502);
+            EXPECT_EQ(one->orders().quantityOf(1'001, 10), (OpenQuantity{ 25, 0 }));
+            one->onCheckReply(6, true);
+            EXPECT_EQ(one->orders().quantityOf(1'002, 10), (OpenQuantity{ 0, 9 }));
             ASSERT_EQ(one->openChecks().size(), 1u);
             EXPECT_EQ(one->openChecks().at(8).quantity, -5);
             one->onCheckReply(8);
+            const auto& accounts = one->accounts();
+            EXPECT_EQ(accounts.limitsOver(1'001).size(), 3u);
+            EXPECT_EQ(accounts.definitions().at(2'000).limits, (RiskLimits{ {}, 80.0 }));
+            EXPECT_EQ(accounts.bookLimits(), (RiskLimits{ 90.0, 95.0 }));
+            EXPECT_EQ(accounts.statuses().size(), 3u);
+            EXPECT_EQ(accounts.forbidden(3'000, 0, {}, 0)->verdict, Decision::Verdict::Blocked);
+            EXPECT_EQ(accounts.forbidden(1'001, 5, {}, 1)->subject, (RiskSubject{ false, 2'000 }));
+            EXPECT_FALSE(one->onAccount(2'000, { 1'001, {} })) << "a circle";
+            EXPECT_TRUE(one->onAccount(1'002, { 1'001, {} }));
+            one->onStatus({ false, 2'000 }, TradingStatus::Active);
             one->onTime(3 * YEAR);
         }
         EXPECT_EQ(restored.serialize(), state.serialize());
-        EXPECT_EQ(restored.pendingCut()->seqNo, 20);
+        EXPECT_EQ(restored.pendingCut()->seqNo, 21);
     }
 }
 
@@ -308,6 +394,54 @@ TEST(RiskState, ARunUnderWayIsCompletedAfterARestore)
     EXPECT_EQ(restored.lastRun()->accounts.at(1'001).tail.valueAtRisk99, 3.0);
     EXPECT_EQ(restored.lastRun()->book->tail.expectedShortfall975, 6.0);
     EXPECT_EQ(restored.pendingCut(), nullptr);
+}
+
+TEST(RiskState, OnlyAnAcceptedOrderIsOpened)
+{
+    auto state = smallState();
+    const Requester requester{ 21, 4, 1 };
+    state.onCheck(8, { requester, 1, 1'001, 10, 5, 501 });
+    EXPECT_TRUE(state.orders().orders().empty()) << "not before the reply";
+    state.onCheckReply(8, false);
+    state.onCheck(9, { requester, 2, 1'001, 10, 5, {} });
+    state.onCheckReply(9, true);
+    EXPECT_TRUE(state.orders().orders().empty());
+
+    state.onCheck(10, { requester, 3, 1'001, 10, 5, 501 });
+    state.onCheckReply(10, true);
+    state.onCheckReply(10, true);
+    EXPECT_EQ(state.orders().orders().at(501), (OpenOrder{ 1'001, 10, 5 }));
+
+    // Closed before its reply.
+    state.onCheck(11, { requester, 4, 1'001, 10, 5, 502 });
+    state.onOrderClosed(502);
+    state.onCheckReply(11, true);
+    EXPECT_FALSE(state.orders().contains(502));
+}
+
+TEST(RiskState, AFillCountsWhateverItsOrder)
+{
+    auto state = smallState();
+    state.onCheck(8, { { 21, 4, 1 }, 1, 1'001, 10, 5, 501 });
+    state.onCheckReply(8, true);
+    ASSERT_TRUE(state.onFill(9, 1'001, 10, 2, 501));
+    ASSERT_TRUE(state.onFill(10, 1'001, 10, 1, 999));
+    ASSERT_TRUE(state.onFill(11, 1'001, 10, 1));
+    EXPECT_EQ(state.inputs().positions.at({ 1'001, 10 }), 304);
+    EXPECT_EQ(state.orders().quantityOf(1'001, 10), (OpenQuantity{ 3, 0 }));
+}
+
+TEST(RiskState, AccountsMakeNoCutDue)
+{
+    auto state = smallState();
+    state.onTime(YEAR);
+    completeRun(state, 7, 1.0);
+    ASSERT_TRUE(state.onAccount(1'001, { {}, { 1.0, {} } }));
+    ASSERT_TRUE(state.onBookLimits({ 1.0, {} }));
+    state.onStatus({ true, 0 }, TradingStatus::Blocked);
+    state.onTime(2 * YEAR);
+    EXPECT_EQ(state.pendingCut(), nullptr);
+    EXPECT_TRUE(state.onFill(8, 1'001, 10, 5)) << "a trade that was made counts, blocked or not";
 }
 
 TEST(RiskState, RejectsADamagedSnapshot)

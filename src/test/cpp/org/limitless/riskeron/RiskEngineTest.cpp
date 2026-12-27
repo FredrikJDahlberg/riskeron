@@ -2,6 +2,11 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cmath>
+#include <random>
+#include <vector>
+
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -12,6 +17,59 @@
 
 namespace org::limitless::riskeron {
 namespace {
+
+// Ranks all outcomes, without a bound from a sample.
+TailRisk plainTailRisk(std::vector<double> pnl)
+{
+    std::ranges::sort(pnl);
+    const std::size_t count = (pnl.size() + 39) / 40;
+    double sum = 0.0;
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        sum += pnl[i];
+    }
+    return { -pnl[(pnl.size() + 99) / 100 - 1], -sum / static_cast<double>(count) };
+}
+
+TEST(RiskEngine, TailRiskIsOfTheSmallestOutcomesHoweverTheyLie)
+{
+    std::mt19937_64 random(3);
+    std::normal_distribution<double> normal(0.0, 1'000.0);
+    for (const std::size_t size : { 1u, 40u, 1'999u, 2'000u, 2'001u, 10'000u, 100'003u })
+    {
+        SCOPED_TRACE(size);
+        std::vector<double> pnl(size);
+        std::ranges::generate(pnl, [&] { return normal(random); });
+        const auto check = [&](const char* order) {
+            const auto actual = tailRisk(pnl);
+            const auto expected = plainTailRisk(pnl);
+            EXPECT_EQ(actual.valueAtRisk99, expected.valueAtRisk99) << order;
+            EXPECT_EQ(actual.expectedShortfall975, expected.expectedShortfall975) << order;
+        };
+        check("any");
+        auto rounded = pnl;
+        std::ranges::transform(pnl, pnl.begin(), [](const double x) { return std::round(x / 500.0); });
+        check("many equal");
+        pnl = rounded;
+        std::ranges::sort(pnl);
+        check("ascending");
+        std::ranges::reverse(pnl);
+        check("descending");
+        // The sample sees only the smallest, so that too few are below its bound.
+        for (std::size_t i = 0; i < size; ++i)
+        {
+            pnl[i] = i % 16 == 0 ? -1e6 - static_cast<double>(i) : static_cast<double>(i);
+        }
+        check("every sixteenth small");
+        for (std::size_t i = 0; i < size; ++i)
+        {
+            pnl[i] = i % 16 == 0 ? static_cast<double>(i) : -static_cast<double>(i);
+        }
+        check("every sixteenth large");
+        std::ranges::fill(pnl, 7.0);
+        check("all equal");
+    }
+}
 
 TEST(TailRisk, PicksTheRightLosses)
 {

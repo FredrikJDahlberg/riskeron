@@ -12,7 +12,8 @@ namespace org::limitless::riskeron::server {
  * message depends only on its index and on what this was made with, so a feed that restarts, or takes over from
  * another, goes on after the messages that are on the log.
  *
- * Underlyings and instruments have ids from 1, the first instruments being the underlyings; accounts from 1001.
+ * Underlyings and instruments have ids from 1, the first instruments being the underlyings; accounts from 1001, all
+ * below account 1000. The first and every other one after it have a limit of 0: they may not add to their risk.
  */
 class SyntheticFeed
 {
@@ -29,7 +30,8 @@ class SyntheticFeed
     /** @param baseTimeNs what expiries count from; the same for every message */
     [[nodiscard]] std::vector<char> message(std::uint64_t index, std::int64_t baseTimeNs) const;
 
-    /** A question what a trade would do. Goes through the instruments and accounts as index rises. */
+    /** A check for an order, whose id is the correlationId. Goes through the instruments and accounts as index rises.
+     */
     [[nodiscard]] std::vector<char> tradeCheck(std::uint64_t index, std::uint64_t correlationId) const;
 
     [[nodiscard]] std::uint32_t accountId(std::uint32_t account) const
@@ -40,6 +42,7 @@ class SyntheticFeed
   private:
     [[nodiscard]] std::vector<char> scenarioSet() const;
     [[nodiscard]] std::vector<char> correlations(std::size_t part) const;
+    [[nodiscard]] std::vector<char> accountDefinition(std::uint32_t index) const;
     [[nodiscard]] std::vector<char> marketData(std::uint32_t underlying, double spotFactor) const;
     [[nodiscard]] std::vector<char> fill(std::uint64_t index, std::uint32_t account, std::uint32_t instrument,
                                          std::int64_t quantity) const;

@@ -10,10 +10,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   precision, and free of code shared with the other backends.
 - `kernel/OptionKernel.hpp` is also compiled as Metal, and later as CUDA: no standard library, no branches, `float` only,
   and no name that Metal reserves (such as `kernel`).
-  Measure accuracy (`KernelTest`, `BackendTest`) and check that `priceBlock` is still vectorized after changing it
+  Measure accuracy (`KernelTest`, `BackendTest`) and check that `priceWholeBlock` is still vectorized after changing it
   (`-Rpass=loop-vectorize` with Clang).
 - `metal/RiskKernels.metal` is embedded by `cmake/EmbedMetal.cmake` behind that header and compiled at run time, so its
   errors show only when a `MetalBackend` is made. The structs in it and in `MetalBackend.mm` must stay the same.
+- `detail/PriceBlock.cpp` has the loop that `FastCpuBackend` and `ScenarioPricer` share. Their results have to be equal
+  to the last digit.
 - A backend prices the unshocked option with the function and processor that price the shocks, or no shock would not be
   exactly no P&L.
 - New single-precision backends join the parameters of `SinglePrecisionBackend` in `BackendTest`.
@@ -34,8 +36,27 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - The state holds a trade check only until its reply is sequenced; the answer is the leader's, from its `TradeChecker`.
   That one lives for a term: a new leader computes a cut for the checks alone (`Cut::isForChecks`), never published, and
   only while no cut waits for its run.
+- `Accounts` (limits, parents, statuses) is part of `RiskState` but not of `RiskInputs`: it changes no figure, so it makes
+  no cut due. A trade check is decided by what it says when the leader replies.
+- `OpenOrders` is part of `RiskState` too, and not of `RiskInputs`. An order is opened by the sequenced reply that accepts
+  its check, not by the leader's decision. Until then the leader counts it itself (`RiskServer::updatedOrders`).
+- An open order is only ever counted as a loss (`TradeChecker::worstOf`). Adding up orders as if all were filled would let
+  one hide another; `EveryCombinationOfFillsKeepsTheLimits` checks it.
+- `RiskState::canBeValued()` is a kept answer, so that a check does not look through every position. It is not in the
+  snapshot. Whatever changes `RiskInputs` in a way that can affect it has to update it;
+  `KnowsWhetherItsInputsCanBeValued` compares it with a fresh one.
+- `TradeChecker` prices each instrument once (`unitOf`) and scales that for every quantity. Do not price a quantity
+  directly anywhere: the last digits would differ, and a limit that is reached exactly would hold or not by chance.
+- `TradeChecker` keeps the summed profits of the accounts under a limit. It has to be told of every fill (`onFill`), and
+  of every definition of an account or an instrument (`forgetGroups`).
+- The worker prepares a `TradeChecker` (`prepare`) from the cut and a copy of the accounts and orders. `RiskServer::adopt`
+  makes up for what was sequenced since: fills, definitions of instruments and of accounts. Whatever else a group comes to
+  depend on has to be made up for there too, also after a failover and a restore;
+  `WhatChangesWhileTheWorkerComputesCounts` checks it.
 - Whatever changes `RiskInputs` goes through `RiskState::change()`, which copies them once a cut has them: the worker and
   the `TradeChecker` still read a cut's inputs after its run is complete.
+- The log has messages of earlier versions. When a message gets a new field, give `Decoder::requiredBlockLength` its
+  length from before, or old ones are skipped.
 - After changing `sbe-risk.xml` run `tools/generate_codecs.sh` and commit the codecs. Do not name a field `offset`, which
   every generated codec has already.
 - After changing the server run `src/test/scripts/cluster_test.py` too (under a minute). The seqeron jar must be of the

@@ -4,6 +4,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <vector>
 
@@ -39,6 +40,7 @@ struct CheckAnswer
     std::int64_t cut = 0;
     std::int64_t valuationTimeNs = 0;
     TradeImpact impact;
+    Decision decision;
 };
 
 /** The way to the log. Both return false if the message was not taken and is to be offered again. */
@@ -79,7 +81,7 @@ class RiskServer
 
     // Snapshots.
 
-    static constexpr std::uint32_t SNAPSHOT_FORMAT = 2;
+    static constexpr std::uint32_t SNAPSHOT_FORMAT = 3;
 
     /** Writes the record with this index. @return its length, or 0 after the last */
     std::int32_t onSnapshot(std::span<std::uint8_t> buffer, std::int32_t recordIndex);
@@ -99,11 +101,20 @@ class RiskServer
   private:
     bool apply(const LogMessage& message);
     void encode(const RunOutput& output);
+    void forgetGroups();
+
+    // What the worker prepares a checker for, and what brings the checker up to date when it arrives.
+    CheckContext contextOfChecks();
+    void adopt(RunOutput& output);
     int answerCheck();
 
     // Nothing while it has to wait for a TradeChecker, which it asks for if none is on its way.
     std::optional<CheckAnswer> answerTo(const TradeCheck& check);
+    std::optional<CheckAnswer> figuresOf(const TradeCheck& check, const OpenOrders& orders);
     [[nodiscard]] bool isCheckerOutdated() const;
+
+    // The open orders, and those that this leader has accepted but whose replies are not on the log yet.
+    const OpenOrders& updatedOrders();
 
     static constexpr std::int64_t NOTHING = std::numeric_limits<std::int64_t>::min();
 
@@ -114,6 +125,12 @@ class RiskServer
     std::uint64_t m_skipped = 0;
     std::int64_t m_clusterTimeNs = 0; // 0 until the first heartbeat, also after a restore
 
+    // What a cut's checker may have missed. Kept by every replica, because the next leader computes a cut that may be
+    // from before its term. Not in the snapshot: after a restore the first checker does without its preparation.
+    std::map<std::uint32_t, std::int64_t> m_lastFills; // by account, those after the newest checker's cut
+    std::int64_t m_lastInstrument = NOTHING;           // the last definition of one
+    std::shared_ptr<const Accounts> m_accountsNow;     // a copy; null once an account is defined
+
     // The leader's.
     bool m_leading = false;
     std::uint64_t m_term = 0;                // counts changes of the lead, to tell what was computed before one
@@ -123,6 +140,8 @@ class RiskServer
     std::size_t m_sent = 0;                  // how many of them are published
 
     std::int64_t m_repliedCheck = NOTHING;   // newest trade check answered in this term
+    std::set<std::int64_t> m_accepted;       // checks for orders accepted in this term, until they have their replies
+    OpenOrders m_ordersWithAccepted;         // unless there are none of those
     std::unique_ptr<TradeChecker> m_checker; // of the newest cut computed in this term
     bool m_isCheckerNew = false;             // it has answered nothing yet
     bool m_isCheckerDue = false;             // one was asked for, for checks alone

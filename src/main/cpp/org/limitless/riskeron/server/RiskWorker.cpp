@@ -45,7 +45,7 @@ PnlMatrix CutCalculator::pnl(const RiskModel& model)
     return computePnl(*m_backend, model.portfolio, model.market, *m_scenarios);
 }
 
-RunOutput CutCalculator::compute(const Cut& cut, const std::uint64_t term)
+RunOutput CutCalculator::compute(const Cut& cut, const CheckContext& context, const std::uint64_t term)
 {
     RunOutput output;
     output.term = term;
@@ -59,6 +59,7 @@ RunOutput CutCalculator::compute(const Cut& cut, const std::uint64_t term)
         {
             m_parameters.reset();
             m_scenarios = std::make_shared<const ScenarioSet>(cut.inputs->scenarios->definition);
+            m_pricer = std::make_shared<const ScenarioPricer>(*m_scenarios);
             m_parameters = cut.inputs->scenarios;
         }
         auto model = modelOf(*cut.inputs, cut.valuationTimeNs);
@@ -69,11 +70,14 @@ RunOutput CutCalculator::compute(const Cut& cut, const std::uint64_t term)
             output.report.backend = m_backend->name();
             output.accountIds = model.accountIds;
         }
-        output.checks = std::make_unique<TradeChecker>(cut, std::move(model), m_scenarios, std::move(accounts));
+        output.checks = std::make_unique<TradeChecker>(cut, std::move(model), m_pricer, std::move(accounts));
+        output.checks->prepare(context);
+        output.accounts = context.accounts;
     }
     catch (const std::exception& error)
     {
         // Whatever it is, the next leader would run into it too, and lose its process if it were let out.
+        output.checks.reset();
         output.failure = error.what();
         output.report.backend = m_backend->name();
     }
@@ -94,11 +98,11 @@ ThreadedWorker::~ThreadedWorker()
     m_thread.join();
 }
 
-void ThreadedWorker::submit(const Cut& cut, const std::uint64_t term)
+void ThreadedWorker::submit(const Cut& cut, const CheckContext& context, const std::uint64_t term)
 {
     {
         const std::lock_guard lock(m_mutex);
-        m_waiting = Job{ cut, term };
+        m_waiting = Job{ cut, context, term };
     }
     m_wake.notify_one();
 }
@@ -122,7 +126,7 @@ void ThreadedWorker::run(const BackendFactory& createBackend)
         }
         const Job job = *std::exchange(m_waiting, std::nullopt);
         lock.unlock();
-        auto output = calculator.compute(job.cut, job.term);
+        auto output = calculator.compute(job.cut, job.context, job.term);
         lock.lock();
         m_finished = std::move(output);
     }
